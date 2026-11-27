@@ -2577,6 +2577,33 @@ export function buildPropGeometry(
       // do caminho. Um cartao so com a altura inteira virava um paredao
       // subindo para o ceu; um cartao por linha fica no lugar de cada
       // pedaco.
+      // Pilha comprida sem repeticao clara (mata curta: cabeca, duas
+      // arvores e a frente, que nao repete): com metade das linhas
+      // parecidas ja e mata - um cartao so com 5-8 linhas de altura virava
+      // uma torre.
+      if (period === 0 && solidRows >= 4) {
+        for (let candidate = 2; candidate <= MAX_OBJECT_PERIOD && period === 0; candidate++) {
+          if (solidRows < candidate + 2) {
+            continue;
+          }
+
+          let same = 0;
+          let total = 0;
+
+          for (let row = first + candidate; row <= y1; row++) {
+            total++;
+
+            if (similarity(x, row, row - candidate) >= SIMILAR_ART) {
+              same++;
+            }
+          }
+
+          if (total > 0 && same * 2 >= total) {
+            period = candidate;
+          }
+        }
+      }
+
       let perRow = false;
 
       if (period === 0 && solidRows >= 4) {
@@ -2591,9 +2618,8 @@ export function buildPropGeometry(
           }
         }
 
-        if (thin * 10 >= solidRows * 7) {
-          perRow = true;
-        }
+        // Fina ou nao: sem periodo, cartao de 4+ linhas e torre.
+        perRow = thin >= 0;
       }
 
       // Linhas da base que nao seguem o padrao: objeto proprio.
@@ -2633,6 +2659,12 @@ export function buildPropGeometry(
 
       runs.push(run);
       column.push(run);
+
+      const debugRuns = (globalThis as { __propRuns?: ObjectRun[] }).__propRuns;
+
+      if (debugRuns) {
+        debugRuns.push(run);
+      }
     }
 
     runsByColumn.push(column);

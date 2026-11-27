@@ -676,8 +676,15 @@ export function composeMapTextures(
         // Arvores e cercas: a sombra no chao (tom de grama mais escuro,
         // que nao existe no tile de grama) tambem e fundo. Na grama alta
         // esse tom e o das folhas e fica.
-        const shadowHue =
-          kind === KIND_PROP ? groundHue(source) : -1;
+        const sourceHue = kind === KIND_PROP ? groundHue(source) : -1;
+
+        // Mata em chao que nao e grama (a de Saffron, no calcamento): o
+        // chao da mata no desenho (o verde-azulado entre as copas) ficava
+        // no cartao e virava listras em pe. Ele tambem e fundo, e vai para
+        // o chao do bloco.
+        const forestFloor =
+          kind === KIND_PROP && sourceHue < 0 && isTreeArt(art.merged);
+        const shadowHue = forestFloor ? FOREST_FLOOR_HUE : sourceHue;
 
         floodCutout(scratch, (offset) =>
           colors.has(
@@ -686,6 +693,10 @@ export function composeMapTextures(
           (shadowHue >= 0 &&
             isShadowOf(scratch[offset], scratch[offset + 1], scratch[offset + 2], shadowHue)),
         );
+
+        if (forestFloor) {
+          writeForestFloor(groundBase, groundOverlay, width, height, x, y, art.merged, scratch);
+        }
       }
 
       writeCell(model, width, height, x, y, scratch);
@@ -693,6 +704,84 @@ export function composeMapTextures(
   }
 
   return { groundBase, groundOverlay, model };
+}
+
+// Matiz do chao das matas no desenho (verde-azulado entre as copas).
+const FOREST_FLOOR_HUE = 155;
+
+/** Desenho de arvore: pelo menos 40% dos pixels sao folha (verde-amarelado). */
+function isTreeArt(pixels: Uint8ClampedArray): boolean {
+  let leaf = 0;
+  let opaque = 0;
+
+  for (let offset = 0; offset < pixels.length; offset += 4) {
+    if (pixels[offset + 3] < 128) {
+      continue;
+    }
+
+    opaque++;
+
+    const [hue, saturation] = hueOf(pixels[offset], pixels[offset + 1], pixels[offset + 2]);
+
+    if (saturation >= 0.3 && hue >= 75 && hue < TEAL_HUE_MIN) {
+      leaf++;
+    }
+  }
+
+  return opaque > 0 && leaf * 10 >= opaque * 4;
+}
+
+/**
+ * Chao do bloco de mata: o proprio desenho, com o que ficou no cartao (as
+ * arvores) trocado pela cor mais comum do chao recortado.
+ */
+function writeForestFloor(
+  groundBase: Uint8ClampedArray,
+  groundOverlay: Uint8ClampedArray,
+  width: number,
+  height: number,
+  x: number,
+  y: number,
+  merged: Uint8ClampedArray,
+  card: Uint8ClampedArray,
+): void {
+  const counts = new Map<number, number>();
+
+  for (let offset = 0; offset < card.length; offset += 4) {
+    if (card[offset + 3] === 0 && merged[offset + 3] >= 128) {
+      const key = (merged[offset] << 16) | (merged[offset + 1] << 8) | merged[offset + 2];
+
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+  }
+
+  let floor = -1;
+  let best = 0;
+
+  for (const [key, count] of counts) {
+    if (count > best) {
+      floor = key;
+      best = count;
+    }
+  }
+
+  if (floor < 0) {
+    return;
+  }
+
+  const cell = new Uint8ClampedArray(CELL_BYTES);
+
+  for (let offset = 0; offset < cell.length; offset += 4) {
+    const cut = card[offset + 3] === 0 && merged[offset + 3] >= 128;
+
+    cell[offset] = cut ? merged[offset] : (floor >> 16) & 255;
+    cell[offset + 1] = cut ? merged[offset + 1] : (floor >> 8) & 255;
+    cell[offset + 2] = cut ? merged[offset + 2] : floor & 255;
+    cell[offset + 3] = 255;
+  }
+
+  writeCell(groundBase, width, height, x, y, cell);
+  writeCell(groundOverlay, width, height, x, y, new Uint8ClampedArray(CELL_BYTES));
 }
 
 // Grama da Gen 3 (RSE e FRLG): verde-azulada. A sombra das arvores no
