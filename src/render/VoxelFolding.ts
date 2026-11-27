@@ -2312,6 +2312,9 @@ interface ObjectRun {
 
   // Linhas de baixo que sao outro objeto (cerca colada na base da mata).
   trimmedFrom: number;
+
+  // Coluna fina e comprida sem repeticao: um cartao por linha.
+  perRow?: boolean;
 }
 
 // Menor pedaco (pixels) que vira cartao proprio num corte de mata.
@@ -2569,6 +2572,30 @@ export function buildPropGeometry(
         }
       }
 
+      // Coluna fina e comprida sem repeticao (corrimao da escadaria do
+      // Indigo Plateau, mureta norte-sul): no GBA ela esta DEITADA ao longo
+      // do caminho. Um cartao so com a altura inteira virava um paredao
+      // subindo para o ceu; um cartao por linha fica no lugar de cada
+      // pedaco.
+      let perRow = false;
+
+      if (period === 0 && solidRows >= 4) {
+        let thin = 0;
+
+        for (let row = first; row <= y1; row++) {
+          if (
+            !(x > 0 && isObject(x - 1, row)) &&
+            !(x < width - 1 && isObject(x + 1, row))
+          ) {
+            thin++;
+          }
+        }
+
+        if (thin * 10 >= solidRows * 7) {
+          perRow = true;
+        }
+      }
+
       // Linhas da base que nao seguem o padrao: objeto proprio.
       let trimmedFrom = y1 + 1;
 
@@ -2601,6 +2628,7 @@ export function buildPropGeometry(
         period,
         topPx,
         trimmedFrom,
+        perRow,
       };
 
       runs.push(run);
@@ -3500,7 +3528,14 @@ export function buildPropGeometry(
     }
 
     if (run.period === 0) {
-      pieces.push([topPx, endPx]);
+      if (run.perRow) {
+        for (let from = topPx; from < endPx; from = (Math.floor(from / 16) + 1) * 16) {
+          pieces.push([from, Math.min(endPx, (Math.floor(from / 16) + 1) * 16)]);
+        }
+      } else {
+        pieces.push([topPx, endPx]);
+      }
+
       continue;
     }
 
@@ -3813,6 +3848,219 @@ export function buildPropGeometry(
  * Monta todo o volume de um mapa a partir dos blocos. Usado pelo
  * renderizador e pelas ferramentas de conferencia (mesmo codigo).
  */
+/**
+ * Cabeca de mata com outra coisa debaixo das pontas (a cerca no topo da
+ * mata do sudoeste de Cerulean): as pontas das arvores vem na camada de
+ * cima (por cima do jogador) e a cerca na de baixo, no mesmo bloco. Como
+ * objeto inteiro, os postes iam para o cartao da arvore e saiam picados
+ * entre as copas. Como topo (CELL_PROP_TOP), o cartao leva so as pontas e
+ * a cerca fica no chao, como no GBA.
+ *
+ * Bloco: objeto em pe com objeto embaixo e nada em cima, com camada por
+ * cima do jogador, e na de baixo pelo menos 20 pixels que nao sao chao
+ * (cores do chao mais perto acima) nem folha verde.
+ */
+export function splitForestHeads(
+  width: number,
+  height: number,
+  kinds: Uint8Array,
+  blockAt: (x: number, y: number) => VolumeBlock | undefined,
+  debugSplit?: string[],
+): void {
+  const rgb = (pixels: Uint8ClampedArray, offset: number): number =>
+    (pixels[offset] << 16) | (pixels[offset + 1] << 8) | pixels[offset + 2];
+
+  for (let y = 0; y < height - 1; y++) {
+    for (let x = 0; x < width; x++) {
+      const index = y * width + x;
+
+      if (kinds[index] !== CELL_PROP || kinds[index + width] !== CELL_PROP) {
+        continue;
+      }
+
+      if (y > 0 && isCoveredKind(kinds[index - width])) {
+        continue;
+      }
+
+      const block = blockAt(x, y);
+      const base = block?.basePixels;
+
+      if (!block?.hasForeground || !base) {
+        continue;
+      }
+
+      let groundY = y - 1;
+
+      while (groundY >= 0 && isCoveredKind(kinds[groundY * width + x])) {
+        groundY--;
+      }
+
+      const ground = groundY >= 0 ? blockAt(x, groundY)?.basePixels : undefined;
+
+      if (!ground) {
+        continue;
+      }
+
+      const colors = new Set<number>();
+
+      for (let offset = 0; offset < ground.length; offset += 4) {
+        colors.add(rgb(ground, offset));
+      }
+
+      let object = 0;
+      let firstRow = 16;
+      let lastRow = -1;
+
+      for (let offset = 0; offset < base.length; offset += 4) {
+        const r = base[offset];
+        const g = base[offset + 1];
+        const b = base[offset + 2];
+
+        if (base[offset + 3] < 128 || colors.has(rgb(base, offset))) {
+          continue;
+        }
+
+        // Folha (verde dominante) e da arvore, nao da outra coisa.
+        if (g > r + 10 && g + 10 > b) {
+          continue;
+        }
+
+        const row = offset >> 6;
+
+        object++;
+        firstRow = Math.min(firstRow, row);
+        lastRow = Math.max(lastRow, row);
+      }
+
+      if (debugSplit) {
+        debugSplit.push(`${x},${y}:${block.metatileId.toString(16)} n=${object} linhas=${firstRow}-${lastRow}`);
+      }
+
+      // Cerca, beira de agua, borda de barranco. Parede de predio por baixo
+      // das pontas enche o bloco: fica.
+      if (object >= 20 && object <= 200) {
+        kinds[index] = CELL_PROP_TOP;
+      }
+    }
+  }
+}
+
+/**
+ * Cerca norte-sul (a grade azul de Saffron, a branca de Cerulean): no GBA e
+ * uma linha fina vista de cima. Em pe, cada bloco virava um poste fino
+ * subindo do chao, e a fileira deles uma vara inclinada. Fica no chao, como
+ * no GBA.
+ *
+ * Coluna de pelo menos 2 objetos sem objeto a leste nem a oeste (7 de cada
+ * 10 linhas), com o desenho estreito: a mediana da largura do que nao e
+ * cor do chao vizinho fica em ate 8 pixels (arbusto e tora sao largos e
+ * continuam em pe).
+ */
+export function flattenThinFences(
+  width: number,
+  height: number,
+  kinds: Uint8Array,
+  blockAt: (x: number, y: number) => VolumeBlock | undefined,
+  debug?: string[],
+): void {
+  const isProp = (x: number, y: number): boolean =>
+    x >= 0 &&
+    x < width &&
+    (kinds[y * width + x] === CELL_PROP || kinds[y * width + x] === CELL_PROP_TOP);
+
+  // Largura do desenho que nao e chao: cores do chao dos dois vizinhos e
+  // tons de grama (verde dominante) ficam de fora.
+  const artWidth = (x: number, y: number): number => {
+    const pixels = blockAt(x, y)?.pixels;
+
+    if (!pixels) {
+      return 16;
+    }
+
+    const colors = new Set<number>();
+
+    for (const nx of [x - 1, x + 1]) {
+      const ground =
+        nx >= 0 && nx < width && kinds[y * width + nx] === 0
+          ? blockAt(nx, y)?.basePixels
+          : undefined;
+
+      for (let offset = 0; ground && offset < ground.length; offset += 4) {
+        colors.add((ground[offset] << 16) | (ground[offset + 1] << 8) | ground[offset + 2]);
+      }
+    }
+
+    let left = 16;
+    let right = -1;
+
+    for (let offset = 0; offset < pixels.length; offset += 4) {
+      const r = pixels[offset];
+      const g = pixels[offset + 1];
+      const b = pixels[offset + 2];
+      const color = (r << 16) | (g << 8) | b;
+
+      if (pixels[offset + 3] < 128 || colors.has(color) || (g > r + 10 && g + 10 > b)) {
+        continue;
+      }
+
+      const column = (offset >> 2) & 15;
+
+      left = Math.min(left, column);
+      right = Math.max(right, column);
+    }
+
+    return right < left ? 0 : right - left + 1;
+  };
+
+  for (let x = 0; x < width; x++) {
+    let y = 0;
+
+    while (y < height) {
+      if (!isProp(x, y)) {
+        y++;
+        continue;
+      }
+
+      const y0 = y;
+
+      while (y < height && isProp(x, y)) {
+        y++;
+      }
+
+      const rows = y - y0;
+
+      if (rows < 2) {
+        continue;
+      }
+
+      let thin = 0;
+      const widths: number[] = [];
+
+      for (let row = y0; row < y; row++) {
+        if (!isProp(x - 1, row) && !isProp(x + 1, row)) {
+          thin++;
+        }
+
+        widths.push(artWidth(x, row));
+      }
+
+      if (debug && thin * 10 >= rows * 7) {
+        debug.push(`x=${x} y=${y0}-${y - 1} larguras=${widths.join(',')}`);
+      }
+
+      widths.sort((a, b) => a - b);
+
+      if (thin * 10 < rows * 7 || widths[(widths.length - 1) >> 1] > 8) {
+        continue;
+      }
+
+      for (let row = y0; row < y; row++) {
+        kinds[row * width + x] = 0;
+      }
+    }
+  }
+}
+
 export function buildMapVolume(
   width: number,
   height: number,
@@ -4100,6 +4348,11 @@ export function buildMapVolume(
 
     return (kind === CELL_GROUND || kind === CELL_FLOWER) && walkable(x, y);
   };
+
+  if (style === 'outdoor') {
+    splitForestHeads(width, height, kinds, blockAt);
+    flattenThinFences(width, height, kinds, blockAt);
+  }
 
   const groundSources =
     chooseGroundSources({
