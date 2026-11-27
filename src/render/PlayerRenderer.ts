@@ -2967,7 +2967,10 @@ export class PlayerRenderer {
         interior ? 'interior' : 'outdoor',
         VOXEL_MAX_WALL_ROWS,
         new Set(this.readBorderMetatileIds(map)),
-        { rockDoorsAsMountains: this.stateAdapter.getFamily() === 'FRLG' },
+        {
+          rockDoorsAsMountains: this.stateAdapter.getFamily() === 'FRLG',
+          underground: map.mapType === UNDERGROUND_MAP_TYPE,
+        },
       );
 
     // A borda deste mapa sobe junto? Os metatiles da borda aparecem dentro

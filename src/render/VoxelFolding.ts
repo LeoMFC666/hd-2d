@@ -1655,7 +1655,73 @@ export function mergeFoldGeometries(
 }
 
 // Montanha/rochedo: desenho com menos que esta fracao de pixels verdes.
+// Ferramentas de conferencia (tools/, scripts de depuracao) ligam com
+// globalThis.__voxelDebug = true para expor os passos intermediarios.
+function voxelDebug(): boolean {
+  return (globalThis as { __voxelDebug?: boolean }).__voxelDebug === true;
+}
+
 const ROCK_GREEN_FRACTION = 0.3;
+
+// Pixels fora das cores do chao para um bloco contar como pedra.
+const ROCK_MIN_OBJECT_PIXELS = 32;
+
+// Distancia (soma das diferencas das fracoes de cada cor, 0 a 2) abaixo da
+// qual um bloco tem a mesma mistura de cores do chao.
+const GROUND_HISTOGRAM_DISTANCE = 1;
+
+function histogramDistance(
+  a: Uint8ClampedArray,
+  b: Uint8ClampedArray | undefined,
+): number {
+  if (!b) {
+    return 2;
+  }
+
+  const counts = new Map<number, number>();
+  let totalA = 0;
+  let totalB = 0;
+
+  for (let offset = 0; offset < a.length; offset += 4) {
+    if (a[offset + 3] >= 128) {
+      totalA++;
+    }
+  }
+
+  for (let offset = 0; offset < b.length; offset += 4) {
+    if (b[offset + 3] >= 128) {
+      totalB++;
+    }
+  }
+
+  if (totalA === 0 || totalB === 0) {
+    return 2;
+  }
+
+  for (let offset = 0; offset < a.length; offset += 4) {
+    if (a[offset + 3] >= 128) {
+      const key = rgbKey(a, offset);
+
+      counts.set(key, (counts.get(key) ?? 0) + 1 / totalA);
+    }
+  }
+
+  for (let offset = 0; offset < b.length; offset += 4) {
+    if (b[offset + 3] >= 128) {
+      const key = rgbKey(b, offset);
+
+      counts.set(key, (counts.get(key) ?? 0) - 1 / totalB);
+    }
+  }
+
+  let distance = 0;
+
+  for (const value of counts.values()) {
+    distance += Math.abs(value);
+  }
+
+  return distance;
+}
 
 // Montanha e grande e grossa: pelo menos tantos blocos, com um quadrado
 // MASS_CORE x MASS_CORE inteiro. Grupos menores que nao sao verdes (pedra
@@ -1663,6 +1729,9 @@ const ROCK_GREEN_FRACTION = 0.3;
 // pe.
 const MASS_MIN_CELLS = 16;
 const MASS_CORE = 3;
+
+// Blocos com cara de chao tolerados no quadrado grosso (quinas de gelo).
+const MASS_CORE_MAX_GROUND = 2;
 
 const rgbKey = (pixels: Uint8ClampedArray, offset: number): number =>
   (pixels[offset] << 16) | (pixels[offset + 1] << 8) | pixels[offset + 2];
@@ -1799,10 +1868,42 @@ function findRockMasses(
   buildingIds: Int32Array,
   blockAt: (x: number, y: number) => VolumeBlock | undefined,
   sources: Int32Array,
+  // Caverna: nao tem arvore. Bloco solido que nao e pedra e longe do chao
+  // andavel e o enchimento de fora da caverna (o planalto amarelado do Rock
+  // Tunnel, desenhado na camada de cima) e fica chao - em pe ele virava
+  // pontinhos soltos no ar.
+  underground = false,
 ): Uint8Array {
   const rocky = new Uint8Array(width * height);
+  // Bloco solido desenhado quase so com as cores do chao (areia cercada com
+  // colisao, parede invisivel na grama).
+  const groundLike = new Uint8Array(width * height);
   const colorCache = new Map<number, Set<number>>();
   const verdicts = new Map<number, boolean>();
+  const groundVerdicts = new Map<number, boolean>();
+  // Algum dos 8 vizinhos e chao andavel.
+  const nearWalkable = (index: number): boolean => {
+    const x = index % width;
+    const y = (index - x) / width;
+
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const block = blockAt(x + dx, y + dy);
+
+        if ((dx !== 0 || dy !== 0) && block && block.collision === 0) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  };
+
+  const sourcePixels = (source: number): Uint8ClampedArray | undefined => {
+    const block = blockAt(source % width, Math.floor(source / width));
+
+    return block?.pixels ?? block?.basePixels;
+  };
 
   const groundColors = (source: number): Set<number> => {
     const cached = colorCache.get(source);
@@ -1846,11 +1947,14 @@ function findRockMasses(
         ? (blockAt(sources[index] % width, Math.floor(sources[index] / width))?.metatileId ?? -1) + 1
         : 0;
 
-    const key = (block?.metatileId ?? 0) * 4096 + sourceId;
+    const key =
+      ((block?.metatileId ?? 0) * 4096 + sourceId) * 2 +
+      (underground && nearWalkable(index) ? 1 : 0);
     const known = verdicts.get(key);
 
     if (known !== undefined) {
       rocky[index] = known ? 1 : 0;
+      groundLike[index] = groundVerdicts.get(key) ? 1 : 0;
       continue;
     }
 
@@ -1873,9 +1977,15 @@ function findRockMasses(
 
       // Folhagem: verde, ou amarelo-esverdeado (as arvores de outono da
       // Berry Forest viravam uma montanha). Areia e pedra sao mais
-      // alaranjadas (G bem abaixo de R).
+      // alaranjadas (G bem abaixo de R); a pedra cinza-azulada das cavernas
+      // (G igual a B, quase cinza) tambem nao e folha - contada como folha,
+      // a parede da caverna virava cartoes em pe (lascas, paredoes
+      // inclinados).
+      const grayTeal =
+        greenChannel - blue <= 12 && (greenChannel - red) * 4 < greenChannel;
+
       if (
-        (greenChannel > red + 16 && greenChannel >= blue) ||
+        (greenChannel > red + 16 && greenChannel >= blue && !grayTeal) ||
         (greenChannel >= red - 10 && greenChannel >= blue + 40 && red >= blue + 40)
       ) {
         green++;
@@ -1883,15 +1993,48 @@ function findRockMasses(
     }
 
     const isRock = object > 0 && green < object * ROCK_GREEN_FRACTION;
+    // Cara de chao: quase so as cores do chao em volta, e nas mesmas
+    // proporcoes (uma pedra sobre chao de pedra usa as mesmas cores, mas
+    // em outra mistura: a pedra de Sevii e as paredes de gelo continuam
+    // pedra).
+    const looksGround =
+      (underground && !isRock && !nearWalkable(index)) ||
+      (object < ROCK_MIN_OBJECT_PIXELS &&
+      (!isRock ||
+        (sources[index] >= 0 &&
+          histogramDistance(
+            pixels,
+            sourcePixels(sources[index]),
+          ) < GROUND_HISTOGRAM_DISTANCE)));
 
     verdicts.set(key, isRock);
+    groundVerdicts.set(key, looksGround);
+    if (voxelDebug()) {
+      ((globalThis as { __rockObj?: Map<number, string> }).__rockObj ??= new Map()).set(
+        index,
+        `obj ${object} green ${green} colors ${colors.size}`,
+      );
+    }
 
     if (isRock) {
       rocky[index] = 1;
     }
+
+    if (looksGround) {
+      groundLike[index] = 1;
+    }
   }
 
   const mass = new Uint8Array(width * height);
+  if (voxelDebug()) {
+    Object.assign(globalThis, {
+      __rocky: rocky,
+      __groundLike: groundLike,
+      __rockSources: sources,
+      __rockBlockAt: blockAt,
+      __rockMask: mask,
+    });
+  }
   const visited = new Uint8Array(width * height);
   const isRocky = (x: number, y: number): boolean =>
     x >= 0 && y >= 0 && x < width && y < height && rocky[y * width + x] === 1;
@@ -1913,8 +2056,12 @@ function findRockMasses(
 
       component.push(cell);
 
-      // Grosso: um quadrado 3x3 inteiro de pedra a partir daqui.
+      // Grosso: um quadrado 3x3 inteiro de pedra a partir daqui - pedra
+      // desenhada, nao bloco com cara de chao (as toras da entrada norte da
+      // Safari Zone, com a trilha de areia bloqueada no meio, viravam uma
+      // caixa).
       let block = true;
+      let groundInCore = 0;
 
       for (let dy = 0; dy < MASS_CORE && block; dy++) {
         for (let dx = 0; dx < MASS_CORE; dx++) {
@@ -1922,7 +2069,13 @@ function findRockMasses(
             block = false;
             break;
           }
+
+          groundInCore += groundLike[(y + dy) * width + x + dx];
         }
+      }
+
+      if (groundInCore > MASS_CORE_MAX_GROUND) {
+        block = false;
       }
 
       if (block) {
@@ -1943,7 +2096,12 @@ function findRockMasses(
       }
     }
 
-    if (thick && component.length >= MASS_MIN_CELLS) {
+    // Montanha de verdade: a maioria dos blocos tem desenho proprio. A
+    // trilha de areia cercada da Safari Zone (areia com colisao entre duas
+    // fileiras de toras) virava uma caixa de areia translucida.
+    const groundCells = component.filter((cell) => groundLike[cell]).length;
+
+    if (thick && component.length >= MASS_MIN_CELLS && groundCells * 2 < component.length) {
       for (const cell of component) {
         mass[cell] = 1;
       }
@@ -2116,11 +2274,31 @@ function findRockMasses(
         }
       }
 
-      if (component.length >= 3) {
+      // Parede da borda do mapa (a beira de pedra das cavernas, na coluna
+      // 0 ou na ultima, com a quina que a liga ao resto): em pe ela virava
+      // um serrote de cartoes ao longo da borda; como caixa ela e a parede
+      // da caverna.
+      const onEdge = component.filter((cell) => {
+        const x = cell % width;
+
+        return x === 0 || x === width - 1;
+      }).length;
+      const alongEdge = onEdge >= 3 && onEdge * 5 >= component.length * 3;
+
+      if (component.length >= 3 && !alongEdge) {
         for (const cell of component) {
           mass[cell] = 0;
         }
       }
+    }
+  }
+
+  // Bloco solido fora das montanhas desenhado so com as cores do chao:
+  // fica chao (3). Em pe ele era um cartao com os poucos pixels que
+  // sobravam do recorte.
+  for (let cell = 0; cell < mass.length; cell++) {
+    if (groundLike[cell] && mass[cell] === 0) {
+      mass[cell] = 3;
     }
   }
 
@@ -2520,6 +2698,36 @@ export function buildPropGeometry(
   const runs: ObjectRun[] = [];
   const runsByColumn: ObjectRun[][] = [];
 
+  // Duas linhas seguidas da coluna se tocam no desenho (algum pixel opaco
+  // na ultima linha de pixels de uma encosta, reto ou na diagonal, num da
+  // primeira da outra). Sem toque, sao objetos diferentes (a cerca de
+  // toras, as flores e a arvore de Four Island, uma em cima da outra):
+  // juntos viravam um cartao so de 5-6 linhas.
+  const touches = (x: number, row: number): boolean => {
+    if (!pixelAt) {
+      return true;
+    }
+
+    const above = row * 16 + 15;
+    const below = above + 1;
+
+    for (let column = 0; column < 16; column++) {
+      if (!pixelAt(x * 16 + column, above)) {
+        continue;
+      }
+
+      for (let dx = -1; dx <= 1; dx++) {
+        const other = column + dx;
+
+        if (other >= 0 && other < 16 && pixelAt(x * 16 + other, below)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  };
+
   for (let x = 0; x < width; x++) {
     const column: ObjectRun[] = [];
     let y = 0;
@@ -2534,6 +2742,10 @@ export function buildPropGeometry(
 
       while (y < height && isObject(x, y)) {
         y++;
+
+        if (y < height && isObject(x, y) && !touches(x, y - 1)) {
+          break;
+        }
       }
 
       const y1 = y - 1;
@@ -3994,19 +4206,23 @@ export function flattenThinFences(
   kinds: Uint8Array,
   blockAt: (x: number, y: number) => VolumeBlock | undefined,
   debug?: string[],
+  // Caverna: as linhas finas norte-sul sao beiradas de penhasco desenhadas
+  // de cima (Rock Tunnel, Mt. Moon). Em pe viravam estacas e postes
+  // escuros; ficam no chao qualquer que seja a largura do desenho.
+  anyWidth = false,
 ): void {
   const isProp = (x: number, y: number): boolean =>
     x >= 0 &&
     x < width &&
     (kinds[y * width + x] === CELL_PROP || kinds[y * width + x] === CELL_PROP_TOP);
 
-  // Largura do desenho que nao e chao: cores do chao dos dois vizinhos e
+  // Pixels do desenho que nao sao chao: cores do chao dos dois vizinhos e
   // tons de grama (verde dominante) ficam de fora.
-  const artWidth = (x: number, y: number): number => {
+  const objectPixels = (x: number, y: number): Uint8Array | undefined => {
     const pixels = blockAt(x, y)?.pixels;
 
     if (!pixels) {
-      return 16;
+      return undefined;
     }
 
     const colors = new Set<number>();
@@ -4022,8 +4238,7 @@ export function flattenThinFences(
       }
     }
 
-    let left = 16;
-    let right = -1;
+    const object = new Uint8Array(256);
 
     for (let offset = 0; offset < pixels.length; offset += 4) {
       const r = pixels[offset];
@@ -4035,13 +4250,108 @@ export function flattenThinFences(
         continue;
       }
 
-      const column = (offset >> 2) & 15;
+      object[offset >> 2] = 1;
+    }
 
-      left = Math.min(left, column);
-      right = Math.max(right, column);
+    return object;
+  };
+
+  if (voxelDebug()) {
+    Object.assign(globalThis, { __objectPixels: objectPixels });
+  }
+
+  // Largura do desenho que nao e chao.
+  const artWidth = (x: number, y: number): number => {
+    const object = objectPixels(x, y);
+
+    if (!object) {
+      return 16;
+    }
+
+    let left = 16;
+    let right = -1;
+
+    for (let pixel = 0; pixel < 256; pixel++) {
+      if (object[pixel]) {
+        left = Math.min(left, pixel & 15);
+        right = Math.max(right, pixel & 15);
+      }
     }
 
     return right < left ? 0 : right - left + 1;
+  };
+
+  // O desenho chega perto da divisa dos dois blocos (beirada de pedra
+  // inteira, nao uma coluna de objetos soltos com chao entre eles).
+  const continuesDown = (x: number, y: number): boolean => {
+    const upper = objectPixels(x, y);
+    const lower = objectPixels(x, y + 1);
+
+    if (!upper || !lower) {
+      return false;
+    }
+
+    // Caverna: pedras soltas empilhadas (o labirinto de pedras do Victory
+    // Road) se encostam; so conta o desenho que atravessa a divisa na
+    // mesma coluna.
+    if (anyWidth) {
+      for (let column = 0; column < 16; column++) {
+        if (!upper[15 * 16 + column]) {
+          continue;
+        }
+
+        for (let dx = -1; dx <= 1; dx++) {
+          if (column + dx >= 0 && column + dx < 16 && lower[column + dx]) {
+            return true;
+          }
+        }
+      }
+
+      return false;
+    }
+
+    let upperNear = false;
+    let lowerNear = false;
+
+    for (let pixel = 12 * 16; pixel < 256; pixel++) {
+      upperNear ||= upper[pixel] === 1;
+    }
+
+    for (let pixel = 0; pixel < 4 * 16; pixel++) {
+      lowerNear ||= lower[pixel] === 1;
+    }
+
+    return upperNear && lowerNear;
+  };
+
+  const walkable = (x: number, y: number): boolean => {
+    const block = blockAt(x, y);
+
+    return x >= 0 && x < width && !!block && block.collision === 0;
+  };
+
+  // Pedra (nao folha): menos de 30% de pixels esverdeados.
+  const rockyArt = (x: number, y: number): boolean => {
+    const pixels = blockAt(x, y)?.pixels;
+
+    if (!pixels) {
+      return false;
+    }
+
+    let opaque = 0;
+    let green = 0;
+
+    for (let offset = 0; offset < pixels.length; offset += 4) {
+      if (pixels[offset + 3] >= 128) {
+        opaque++;
+
+        if (pixels[offset + 1] > pixels[offset] + 10 && pixels[offset + 1] + 10 > pixels[offset + 2]) {
+          green++;
+        }
+      }
+    }
+
+    return opaque > 0 && green * 10 < opaque * 3;
   };
 
   for (let x = 0; x < width; x++) {
@@ -4076,13 +4386,89 @@ export function flattenThinFences(
         widths.push(artWidth(x, row));
       }
 
-      if (debug && thin * 10 >= rows * 7) {
-        debug.push(`x=${x} y=${y0}-${y - 1} larguras=${widths.join(',')}`);
+      if (debug && (thin * 10 >= rows * 7 || voxelDebug())) {
+        debug.push(`x=${x} y=${y0}-${y - 1} larguras=${widths.join(',')} fino=${thin}/${rows}`);
+      }
+
+      // Caverna: cada bloco da coluna desenhado como uma linha fina (a
+      // mureta verde do Victory Road, de 3 a 4 pixels) fica no chao, mesmo
+      // com objetos dos lados - as quinas (largas) continuam em pe com a
+      // parede leste-oeste.
+      if (anyWidth) {
+        for (let row = y0; row < y; row++) {
+          if (widths[row - y0] <= 8) {
+            kinds[row * width + x] = 0;
+          }
+        }
       }
 
       widths.sort((a, b) => a - b);
 
-      if (thin * 10 < rows * 7 || widths[(widths.length - 1) >> 1] > 8) {
+      // Beirada de penhasco norte-sul (a lateral dos rochedos e planaltos
+      // das ilhas Sevii, da Safari Zone): desenho de pedra continuo, com
+      // chao andavel do lado. Em pe virava um serrote de cartoes; fica no
+      // chao, como no GBA.
+      let walkSide = 0;
+      let rockyRows = 0;
+      let joins = 0;
+
+      for (let row = y0; row < y; row++) {
+        if (walkable(x - 1, row) || walkable(x + 1, row)) {
+          walkSide++;
+        }
+
+        if (rockyArt(x, row)) {
+          rockyRows++;
+        }
+
+        if (row + 1 < y && continuesDown(x, row)) {
+          joins++;
+        }
+      }
+
+      // Pedras brancas enfileiradas (os marcos do caminho do Indigo
+      // Plateau) se encostam como uma beirada, mas sao objetos soltos.
+      let maxSum = 0;
+      let minSum = 0;
+      let counted = 0;
+
+      for (let row = y0; row < y; row++) {
+        const object = objectPixels(x, row);
+        const pixels = blockAt(x, row)?.pixels;
+
+        for (let pixel = 0; object && pixels && pixel < 256; pixel++) {
+          if (object[pixel]) {
+            const offset = pixel * 4;
+
+            maxSum += Math.max(pixels[offset], pixels[offset + 1], pixels[offset + 2]);
+            minSum += Math.min(pixels[offset], pixels[offset + 1], pixels[offset + 2]);
+            counted++;
+          }
+        }
+      }
+
+      const paleStone =
+        counted > 0 &&
+        maxSum >= counted * 170 &&
+        (maxSum - minSum) * 100 < maxSum * 15;
+
+      const cliffEdge =
+        rows >= 3 &&
+        !paleStone &&
+        thin * 2 >= rows &&
+        walkSide * 2 >= rows &&
+        rockyRows * 5 >= rows * 3 &&
+        joins * 10 >= (rows - 1) * 7;
+
+      if (debug) {
+        debug.push(`  beirada=${cliffEdge} lado=${walkSide} pedra=${rockyRows} junta=${joins}`);
+      }
+
+      if (
+        !cliffEdge &&
+        (thin * 10 < rows * 7 ||
+          (!anyWidth && widths[(widths.length - 1) >> 1] > 8))
+      ) {
         continue;
       }
 
@@ -4108,6 +4494,8 @@ export function buildMapVolume(
     // Ilhas Seafoam, Caverna Celeste) vira montanha. No FRLG as casas sao
     // todas do tileset secundario; no RSE nao foi conferido.
     rockDoorsAsMountains?: boolean;
+    // Mapa subterraneo (caverna).
+    underground?: boolean;
   } = {},
 ): MapVolume {
   // Cada bloco e consultado muitas vezes: guarda a primeira resposta.
@@ -4132,6 +4520,7 @@ export function buildMapVolume(
 
   const mask =
     computeFoldMask(width, height, blockAt);
+
 
   // Bloco com comportamento de agua (pedra no mar, borda de mar
   // impassavel) nunca sobe: fica na agua, rebaixado com ela.
@@ -4271,7 +4660,15 @@ export function buildMapVolume(
 
   const masses =
     style === 'outdoor'
-      ? findRockMasses(width, height, mask, buildingIds, blockAt, provisional)
+      ? findRockMasses(
+          width,
+          height,
+          mask,
+          buildingIds,
+          blockAt,
+          provisional,
+          options.underground === true,
+        )
       : new Uint8Array(width * height);
 
   // Pedacos de casa na borda do mapa (findRockMasses marca com 2) viram
@@ -4343,6 +4740,11 @@ export function buildMapVolume(
           below++;
         }
 
+        // Bloco com cara de chao (e o topo em cima dele): fica chao.
+        if (masses[below * width + x] === 3) {
+          continue;
+        }
+
         const structure =
           style === 'interior'
             ? interiorProps[below * width + x] === 0
@@ -4383,7 +4785,7 @@ export function buildMapVolume(
 
   if (style === 'outdoor') {
     splitForestHeads(width, height, kinds, blockAt);
-    flattenThinFences(width, height, kinds, blockAt);
+    flattenThinFences(width, height, kinds, blockAt, undefined, options.underground === true);
   }
 
   const groundSources =
