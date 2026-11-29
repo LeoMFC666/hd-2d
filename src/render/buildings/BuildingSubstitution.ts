@@ -314,6 +314,8 @@ export function substituteBuildings<T extends Block>(
   blocks: (T | undefined)[];
   graphics: Map<number, Gen3MetatileGraphics | null>;
   buildings: PlacedBuilding[];
+  // Blocos ocupados pelas construcoes com modelo (sem as cercas).
+  footprint?: ReadonlySet<number>;
 } {
   const result = blocks.slice();
   const resultGraphics = new Map(graphics);
@@ -1137,6 +1139,8 @@ export function substituteBuildings<T extends Block>(
     buildings.push({ kind: house.kind, x: house.x, y: house.y, model });
   }
 
+  const footprint = new Set(taken);
+
   // Cercas norte-sul: cartao em pe ao longo da coluna (ver FenceModel).
   if (!options.interior && options.fences !== false) {
     for (const run of findNorthSouthFences(width, height, result, resultGraphics, taken)) {
@@ -1162,5 +1166,5 @@ export function substituteBuildings<T extends Block>(
     }
   }
 
-  return { blocks: result, graphics: resultGraphics, buildings };
+  return { blocks: result, graphics: resultGraphics, buildings, footprint };
 }

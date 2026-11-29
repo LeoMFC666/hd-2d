@@ -5702,6 +5702,37 @@ export function buildMapVolume(
     );
   }
 
+  // Entrada de caverna (warp encostado na montanha, fora de predio): faz
+  // parte do relevo, com a porta no desenho da encosta.
+  if (options.mountainModels) {
+    for (const warp of warps) {
+      const index = warp.y * width + warp.x;
+
+      if (
+        warp.x < 0 ||
+        warp.y < 0 ||
+        warp.x >= width ||
+        warp.y >= height ||
+        buildingIds[index] !== 0 ||
+        kinds[index] !== CELL_GROUND
+      ) {
+        continue;
+      }
+
+      const near = [[1, 0], [-1, 0], [0, -1], [0, 1]].filter(([dx, dy]) => {
+        const nx = warp.x + dx;
+        const ny = warp.y + dy;
+
+        return nx >= 0 && ny >= 0 && nx < width && ny < height && mountains[ny * width + nx] === 1;
+      }).length;
+
+      // Porta na face: montanha dos dois lados ou em cima.
+      if (near >= 2 || (warp.y > 0 && mountains[index - width] === 1)) {
+        mountains[index] = 1;
+      }
+    }
+  }
+
   // Bloco de pedra solto (placa, pedra, poste com desenho de pedra): so
   // vira montanha em grupo de 3+ blocos; sozinho fica no chao.
   if (options.mountainModels) {

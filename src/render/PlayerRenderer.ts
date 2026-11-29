@@ -3697,6 +3697,20 @@ export class PlayerRenderer {
       animation = animation.slice(0, 2);
     }
 
+    // Blocos das construcoes (modelos proprios e predios dobrados): a
+    // montanha encosta neles sem descer.
+    const anchors = new Uint8Array(map.width * map.height);
+
+    if (volume) {
+      for (let index = 0; index < anchors.length; index++) {
+        anchors[index] = volume.buildingIds[index] > 0 ? 1 : 0;
+      }
+
+      for (const cell of substituted.footprint ?? []) {
+        anchors[cell] = 1;
+      }
+    }
+
     // Montanhas: modelo 3D com o desenho do mapa de textura (as duas
     // camadas), e cercas leste-oeste: modelo 3D.
     const mountainGeometry =
@@ -3705,6 +3719,7 @@ export class PlayerRenderer {
             map.width,
             map.height,
             (x, y) => volume.mountains?.[y * map.width + x] === 1,
+            (x, y) => anchors[y * map.width + x] === 1,
           )
         : undefined;
 

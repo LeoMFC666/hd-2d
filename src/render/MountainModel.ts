@@ -29,6 +29,9 @@ export function buildMountainGeometry(
   height: number,
   // Bloco de montanha.
   isMountain: (x: number, y: number) => boolean,
+  // Bloco de construcao com modelo (torre, casa): a montanha encosta
+  // nela na altura cheia, sem descer - a parede do predio fecha o relevo.
+  isAnchor: (x: number, y: number) => boolean = () => false,
 ): FoldGeometryData | undefined {
   const cell = (x: number, y: number): boolean => {
     // Fora do mapa: continua como a borda do mapa (a montanha segue no
@@ -36,7 +39,7 @@ export function buildMountainGeometry(
     const cx = Math.min(width - 1, Math.max(0, x));
     const cy = Math.min(height - 1, Math.max(0, y));
 
-    return isMountain(cx, cy);
+    return isMountain(cx, cy) || isAnchor(cx, cy);
   };
 
   let any = false;
