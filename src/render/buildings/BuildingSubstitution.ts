@@ -308,7 +308,8 @@ export function substituteBuildings<T extends Block>(
   blocks: readonly (T | undefined)[],
   graphics: ReadonlyMap<number, Gen3MetatileGraphics | null>,
   // Interior (casas, predios): sem cercas e objetos de rua.
-  options: { interior?: boolean } = {},
+  // fences: false deixa as cercas desenhadas no chao (mapa plano).
+  options: { interior?: boolean; fences?: boolean } = {},
 ): {
   blocks: (T | undefined)[];
   graphics: Map<number, Gen3MetatileGraphics | null>;
@@ -1137,7 +1138,7 @@ export function substituteBuildings<T extends Block>(
   }
 
   // Cercas norte-sul: cartao em pe ao longo da coluna (ver FenceModel).
-  if (!options.interior) {
+  if (!options.interior && options.fences !== false) {
     for (const run of findNorthSouthFences(width, height, result, resultGraphics, taken)) {
       const source = graphics.get(run.metatileId);
 

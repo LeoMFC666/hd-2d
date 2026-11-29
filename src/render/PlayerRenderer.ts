@@ -38,6 +38,13 @@ const SMOOTH_ENTITY_MOVEMENT =
 const VOXEL_FOLDING =
   true;
 
+// Terreno plano: sem dobra de montanhas, arvores, cercas e objetos em pe -
+// o mapa fica como o desenho original do GBA, e so as construcoes com
+// modelo proprio (ver buildings/) saem do chao. Base para modelar o
+// terreno peca por peca.
+const FLAT_TERRAIN =
+  true;
+
 // Altura maxima da fachada, em blocos. 2 reproduz bem casas da Gen 3
 // (telhado ~2 linhas + fachada ~2 linhas).
 const VOXEL_MAX_WALL_ROWS =
@@ -3193,6 +3200,7 @@ export class PlayerRenderer {
           interior:
             map.mapType === INDOOR_MAP_TYPE ||
             map.mapType === SECRET_BASE_MAP_TYPE,
+          fences: !FLAT_TERRAIN,
         },
       );
 
@@ -3210,7 +3218,7 @@ export class PlayerRenderer {
     // objeto em pe, ledge, grama alta, flor ou chao. Calculado ANTES das
     // texturas: chao e modelos sao compostos a partir dele.
     const computed =
-      VOXEL_FOLDING
+      VOXEL_FOLDING && !FLAT_TERRAIN
         ? this.computeVolume(map, data.blocks, data.graphics)
         : undefined;
 
@@ -3352,6 +3360,11 @@ export class PlayerRenderer {
       (renderData.blocks[y * map.width + x]?.collision ?? 0) !== 0,
     );
 
+    // Terreno plano: a agua fica na altura do chao (sem barrancos).
+    if (FLAT_TERRAIN) {
+      water.fill(0);
+    }
+
     // A borda e agua? Compara o comportamento (MB_*) dos metatiles da
     // borda com o da agua do proprio mapa: se a maioria da borda tem um
     // comportamento de agua, o padding afunda junto. (Contar ocorrencias
@@ -3387,7 +3400,7 @@ export class PlayerRenderer {
       }
 
       const lowered =
-        border.length > 0 && wet * 2 >= border.length;
+        !FLAT_TERRAIN && border.length > 0 && wet * 2 >= border.length;
 
       const key =
         this.createMapKey(map.mapGroup, map.mapNumber);
@@ -3611,8 +3624,10 @@ export class PlayerRenderer {
       animation = animation.slice(0, 2);
     }
 
+    // Plano: o grupo so leva os modelos das construcoes.
     const voxelGroup =
-      voxel?.group;
+      voxel?.group ??
+      (substituted.buildings.length > 0 ? new THREE.Group() : undefined);
 
     if (voxelGroup) {
       voxelGroup.position.set(
