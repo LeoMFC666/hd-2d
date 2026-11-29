@@ -184,6 +184,7 @@ import {
 import {
   buildGroundGeometry,
   buildMapVolume,
+  keepTreesAndFences,
   buildPropGeometry,
   CELL_PROP,
   CELL_PROP_TOP,
@@ -3000,7 +3001,9 @@ export class PlayerRenderer {
       const raisedKey =
         this.createMapKey(map.mapGroup, map.mapNumber);
 
-      if (this.paddingRaised.get(raisedKey) !== raised) {
+      if (FLAT_TERRAIN) {
+        // Borda plana: as arvores da borda ficam no desenho do chao.
+      } else if (this.paddingRaised.get(raisedKey) !== raised) {
         this.paddingRaised.set(raisedKey, raised);
         this.paddingDirty = true;
       }
@@ -3200,7 +3203,7 @@ export class PlayerRenderer {
           interior:
             map.mapType === INDOOR_MAP_TYPE ||
             map.mapType === SECRET_BASE_MAP_TYPE,
-          fences: !FLAT_TERRAIN,
+          fences: true,
         },
       );
 
@@ -3218,9 +3221,21 @@ export class PlayerRenderer {
     // objeto em pe, ledge, grama alta, flor ou chao. Calculado ANTES das
     // texturas: chao e modelos sao compostos a partir dele.
     const computed =
-      VOXEL_FOLDING && !FLAT_TERRAIN
+      VOXEL_FOLDING
         ? this.computeVolume(map, data.blocks, data.graphics)
         : undefined;
+
+    // Terreno plano: so arvores e cercas ficam em pe (cartoes recortados).
+    if (computed && FLAT_TERRAIN) {
+      computed.volume =
+        keepTreesAndFences(
+          computed.volume,
+          map.width,
+          map.height,
+          computed.blockAt,
+          map.mapType === UNDERGROUND_MAP_TYPE,
+        );
+    }
 
     const volume =
       computed?.volume;

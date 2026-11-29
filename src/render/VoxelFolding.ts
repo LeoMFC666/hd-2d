@@ -5935,3 +5935,123 @@ function findBuildings(
 
   return ids;
 }
+
+/**
+ * Terreno plano com arvores e cercas em pe: do volume so ficam os objetos
+ * que sao arvore (folhagem verde) ou cerca (metatile repetido em fileira).
+ * O resto - montanhas, predios dobrados, placas, pedras, ledges, grama -
+ * volta a ser chao (desenho original). As arvores e cercas continuam como
+ * cartoes recortados (o fundo vira chao, ver composeMapTextures).
+ */
+export function keepTreesAndFences(
+  volume: MapVolume,
+  width: number,
+  height: number,
+  blockAt: (x: number, y: number) => VolumeBlock | undefined,
+  // Caverna: fileira de pedras nao e cerca.
+  underground = false,
+): MapVolume {
+  const source = volume.kinds;
+  const kinds = new Uint8Array(source.length);
+  const isProp = (x: number, y: number): boolean =>
+    x >= 0 &&
+    y >= 0 &&
+    x < width &&
+    y < height &&
+    (source[y * width + x] === CELL_PROP || source[y * width + x] === CELL_PROP_TOP);
+
+  const leafy = (x: number, y: number): boolean => {
+    const pixels = blockAt(x, y)?.pixels;
+
+    if (!pixels) {
+      return false;
+    }
+
+    let leaf = 0;
+    let total = 0;
+
+    for (let offset = 0; offset < pixels.length; offset += 4) {
+      if (pixels[offset + 3] < 128) {
+        continue;
+      }
+
+      total++;
+
+      const r = pixels[offset];
+      const g = pixels[offset + 1];
+      const b = pixels[offset + 2];
+      const max = Math.max(r, g, b);
+      const min = Math.min(r, g, b);
+
+      // Verde ou verde-amarelado saturado (folha), nao verde-azulado.
+      if (max > 0 && (max - min) * 10 >= max * 3 && g === max && g > b + 16) {
+        leaf++;
+      }
+    }
+
+    return total > 0 && leaf * 10 >= total * 3;
+  };
+
+  const sameRun = (x: number, y: number, dx: number, dy: number): number => {
+    const id = blockAt(x, y)?.metatileId;
+    let count = 1;
+
+    for (const sign of [-1, 1]) {
+      let step = 1;
+
+      while (
+        isProp(x + dx * step * sign, y + dy * step * sign) &&
+        blockAt(x + dx * step * sign, y + dy * step * sign)?.metatileId === id
+      ) {
+        count++;
+        step++;
+      }
+    }
+
+    return count;
+  };
+
+  const keep = new Uint8Array(source.length);
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (!isProp(x, y)) {
+        continue;
+      }
+
+      // Topo de objeto: decide junto com o objeto logo abaixo.
+      let base = y;
+
+      while (base < height - 1 && source[base * width + x] === CELL_PROP_TOP) {
+        base++;
+      }
+
+      const tree = leafy(x, y) || leafy(x, base);
+      const fence =
+        !tree &&
+        !underground &&
+        (FENCE_METATILES.has(blockAt(x, base)?.metatileId ?? -1) ||
+          sameRun(x, base, 1, 0) >= 3 ||
+          sameRun(x, base, 0, 1) >= 3);
+
+      if (tree || fence) {
+        keep[y * width + x] = 1;
+      }
+    }
+  }
+
+  for (let index = 0; index < kinds.length; index++) {
+    kinds[index] = keep[index] ? source[index] : CELL_GROUND;
+  }
+
+  return {
+    ...volume,
+    kinds,
+    structures: emptyFoldGeometry(),
+    details: emptyFoldGeometry(),
+    buildings: [],
+  };
+}
+
+// Cercas do tileset primario do FRLG (branca, madeira).
+const FENCE_METATILES = new Set([0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5]);
