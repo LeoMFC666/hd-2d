@@ -1839,6 +1839,18 @@ function massSideStrips(
   // com o mesmo metatile na base.
   const byMetatile = new Map<number, SideStrip>();
 
+  let longest: SideStrip | null = null;
+
+  for (const strip of best) {
+    if (strip && (!longest || strip.x1 - strip.x0 > longest.x1 - longest.x0)) {
+      longest = strip;
+    }
+  }
+
+  if (longest && longest.x1 - longest.x0 + 1 < MIN_SIDE_STRIP) {
+    longest = null;
+  }
+
   for (const strip of best) {
     if (strip) {
       const id = metatileAt(strip.x0, strip.y1);
@@ -1857,9 +1869,20 @@ function massSideStrips(
       return null;
     }
 
-    return best[id] ?? byMetatile.get(metatileAt(x0, y1)) ?? null;
+    // Trecho curto (1-3 colunas) repetido vira paineis de estante na
+    // lateral: o paredao mais comprido do mapa fica mais liso.
+    const own = best[id] ?? byMetatile.get(metatileAt(x0, y1)) ?? null;
+
+    if (own && own.x1 - own.x0 + 1 >= MIN_SIDE_STRIP) {
+      return own;
+    }
+
+    return longest ?? own;
   };
 }
+
+// Colunas minimas do trecho de paredao usado nas laterais das montanhas.
+const MIN_SIDE_STRIP = 4;
 
 function findRockMasses(
   width: number,
@@ -2770,10 +2793,48 @@ export function buildPropGeometry(
 
       const y0 = y;
 
+      // Sequencia inteira; se ela repete um padrao (mata), fica inteira -
+      // a mata do Safari tem chao entre as copas e, dividida onde o desenho
+      // nao encosta, virava pedacos soltos de altura errada (listras).
+      let whole = y;
+
+      while (whole < height && isObject(x, whole)) {
+        whole++;
+      }
+
+      let wholeFirst = y0;
+
+      while (wholeFirst < whole && kinds[wholeFirst * width + x] === CELL_PROP_TOP) {
+        wholeFirst++;
+      }
+
+      let repeats = false;
+
+      for (let candidate = 1; candidate <= MAX_OBJECT_PERIOD && !repeats; candidate++) {
+        const rowsTotal = whole - wholeFirst;
+
+        if (rowsTotal < candidate * 2 || (candidate === 1 && rowsTotal < 3)) {
+          continue;
+        }
+
+        let same = 0;
+        let total = 0;
+
+        for (let row = wholeFirst + candidate; row < whole; row++) {
+          total++;
+
+          if (similarity(x, row, row - candidate) >= SIMILAR_ART) {
+            same++;
+          }
+        }
+
+        repeats = total > 0 && same * 10 >= total * 7;
+      }
+
       while (y < height && isObject(x, y)) {
         y++;
 
-        if (y < height && isObject(x, y) && !touches(x, y - 1)) {
+        if (!repeats && y < height && isObject(x, y) && !touches(x, y - 1)) {
           break;
         }
       }
@@ -2972,8 +3033,38 @@ export function buildPropGeometry(
     }
 
     for (const [candidate, count] of votes) {
-      if (solidRows > candidate && count * 10 >= solidRows * 6) {
+      // Duas copas inteiras: arvore solta de 3 linhas com os blocos da mata
+      // ficava cortada numa coluna so (tira saltada no meio da copa).
+      if (solidRows >= candidate * 2 && count * 10 >= solidRows * 6) {
         run.period = candidate;
+      }
+    }
+  }
+
+  // ---- arvore solta (grupo pequeno, ate 4 colunas e 6 linhas): um
+  // cartao inteiro por coluna, todas com a mesma altura - cortada pelo
+  // periodo aprendido das matas, cada coluna saia numa altura e a copa se
+  // desmanchava em tiras. ----
+  {
+    const bounds = new Map<number, [number, number, number, number]>();
+
+    for (const run of runs) {
+      const box = bounds.get(run.group) ?? [run.x, run.x, run.y0, run.y1];
+
+      box[0] = Math.min(box[0], run.x);
+      box[1] = Math.max(box[1], run.x);
+      box[2] = Math.min(box[2], run.y0);
+      box[3] = Math.max(box[3], run.y1);
+      bounds.set(run.group, box);
+    }
+
+    for (const run of runs) {
+      const box = bounds.get(run.group) as [number, number, number, number];
+
+      if (box[1] - box[0] < 4 && box[3] - box[2] < 6 && box[2] > 0 && box[3] < height - 1) {
+        run.period = 0;
+        run.perRow = false;
+        run.trimmedFrom = run.y1 + 1;
       }
     }
   }

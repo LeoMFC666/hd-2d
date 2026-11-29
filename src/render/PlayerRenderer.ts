@@ -3007,9 +3007,7 @@ export class PlayerRenderer {
       const raisedKey =
         this.createMapKey(map.mapGroup, map.mapNumber);
 
-      if (FLAT_TERRAIN) {
-        // Borda plana: as arvores da borda ficam no desenho do chao.
-      } else if (this.paddingRaised.get(raisedKey) !== raised) {
+      if (this.paddingRaised.get(raisedKey) !== raised) {
         this.paddingRaised.set(raisedKey, raised);
         this.paddingDirty = true;
       }
@@ -3232,7 +3230,12 @@ export class PlayerRenderer {
         : undefined;
 
     // Terreno plano: so arvores e cercas ficam em pe (cartoes recortados).
-    if (computed && FLAT_TERRAIN) {
+    if (
+      computed &&
+      FLAT_TERRAIN &&
+      map.mapType !== INDOOR_MAP_TYPE &&
+      map.mapType !== SECRET_BASE_MAP_TYPE
+    ) {
       computed.volume =
         keepTreesAndFences(
           computed.volume,
@@ -3384,7 +3387,7 @@ export class PlayerRenderer {
     );
 
     // Terreno plano: a agua fica na altura do chao (sem barrancos).
-    if (FLAT_TERRAIN) {
+    if (FLAT_TERRAIN && !MODEL_TERRAIN) {
       water.fill(0);
     }
 
@@ -3423,7 +3426,7 @@ export class PlayerRenderer {
       }
 
       const lowered =
-        !FLAT_TERRAIN && border.length > 0 && wet * 2 >= border.length;
+        (!FLAT_TERRAIN || MODEL_TERRAIN) && border.length > 0 && wet * 2 >= border.length;
 
       const key =
         this.createMapKey(map.mapGroup, map.mapNumber);
