@@ -45,6 +45,11 @@ const VOXEL_FOLDING =
 const FLAT_TERRAIN =
   true;
 
+// Sobre o plano: montanhas (caixas de pedra), casas sem modelo proprio
+// (dobradas) e ledges voltam em 3D.
+const MODEL_TERRAIN =
+  true;
+
 // Altura maxima da fachada, em blocos. 2 reproduz bem casas da Gen 3
 // (telhado ~2 linhas + fachada ~2 linhas).
 const VOXEL_MAX_WALL_ROWS =
@@ -2978,6 +2983,7 @@ export class PlayerRenderer {
         {
           rockDoorsAsMountains: this.stateAdapter.getFamily() === 'FRLG',
           underground: map.mapType === UNDERGROUND_MAP_TYPE,
+          noThinMasses: FLAT_TERRAIN,
         },
       );
 
@@ -3234,6 +3240,7 @@ export class PlayerRenderer {
           map.height,
           computed.blockAt,
           map.mapType === UNDERGROUND_MAP_TYPE,
+          { structures: MODEL_TERRAIN },
         );
     }
 

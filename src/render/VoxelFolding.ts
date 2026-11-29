@@ -1873,6 +1873,7 @@ function findRockMasses(
   // Tunnel, desenhado na camada de cima) e fica chao - em pe ele virava
   // pontinhos soltos no ar.
   underground = false,
+  noThinMasses = false,
 ): Uint8Array {
   const rocky = new Uint8Array(width * height);
   // Bloco solido desenhado quase so com as cores do chao (areia cercada com
@@ -2288,6 +2289,35 @@ function findRockMasses(
       if (component.length >= 3 && !alongEdge) {
         for (const cell of component) {
           mass[cell] = 0;
+        }
+      }
+    }
+  }
+
+  // Sem lascas: coluna de montanha com um bloco so de largura (beirada,
+  // ponta de rochedo arredondado) vira chao - como caixa ela era uma laje
+  // alta e fina, uma barbatana em pe na ponta do rochedo.
+  if (noThinMasses) {
+    let changed = true;
+
+    while (changed) {
+      changed = false;
+
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const cell = y * width + x;
+
+          if (mass[cell] !== 1) {
+            continue;
+          }
+
+          const west = x > 0 && mass[cell - 1] === 1;
+          const east = x < width - 1 && mass[cell + 1] === 1;
+
+          if (!west && !east) {
+            mass[cell] = 3;
+            changed = true;
+          }
         }
       }
     }
@@ -4496,6 +4526,8 @@ export function buildMapVolume(
     rockDoorsAsMountains?: boolean;
     // Mapa subterraneo (caverna).
     underground?: boolean;
+    // Coluna de montanha de um bloco so de largura vira chao.
+    noThinMasses?: boolean;
   } = {},
 ): MapVolume {
   // Cada bloco e consultado muitas vezes: guarda a primeira resposta.
@@ -4668,6 +4700,7 @@ export function buildMapVolume(
           blockAt,
           provisional,
           options.underground === true,
+          options.noThinMasses === true,
         )
       : new Uint8Array(width * height);
 
@@ -5950,6 +5983,8 @@ export function keepTreesAndFences(
   blockAt: (x: number, y: number) => VolumeBlock | undefined,
   // Caverna: fileira de pedras nao e cerca.
   underground = false,
+  // structures: montanhas, predios dobrados e ledges continuam em 3D.
+  options: { structures?: boolean } = {},
 ): MapVolume {
   const source = volume.kinds;
   const kinds = new Uint8Array(source.length);
@@ -6041,16 +6076,23 @@ export function keepTreesAndFences(
   }
 
   for (let index = 0; index < kinds.length; index++) {
-    kinds[index] = keep[index] ? source[index] : CELL_GROUND;
+    const kind = source[index];
+    const solid =
+      options.structures &&
+      (kind === CELL_STRUCTURE || kind === CELL_STRUCTURE_TOP || kind === CELL_LEDGE);
+
+    kinds[index] = keep[index] || solid ? kind : CELL_GROUND;
   }
 
-  return {
-    ...volume,
-    kinds,
-    structures: emptyFoldGeometry(),
-    details: emptyFoldGeometry(),
-    buildings: [],
-  };
+  return options.structures
+    ? { ...volume, kinds }
+    : {
+        ...volume,
+        kinds,
+        structures: emptyFoldGeometry(),
+        details: emptyFoldGeometry(),
+        buildings: [],
+      };
 }
 
 // Cercas do tileset primario do FRLG (branca, madeira).
