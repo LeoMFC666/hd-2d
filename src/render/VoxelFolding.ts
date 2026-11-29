@@ -1593,6 +1593,13 @@ export interface MapVolume {
   details: FoldGeometryData;
 
   buildings: BuildingVolume[];
+
+  // Blocos de montanha que viram modelo 3D (opcao mountainModels).
+  mountains?: Uint8Array;
+
+  // Blocos de cerca leste-oeste (keepTreesAndFences): modelo 3D, nao
+  // cartao.
+  fences?: Uint8Array;
 }
 
 function emptyFoldGeometry(): FoldGeometryData {
@@ -5197,6 +5204,9 @@ export function buildMapVolume(
     underground?: boolean;
     // Coluna de montanha de um bloco so de largura vira chao.
     noThinMasses?: boolean;
+    // Montanhas viram modelo 3D proprio (MountainModel): ficam fora da
+    // dobra e saem marcadas em MapVolume.mountains.
+    mountainModels?: boolean;
   } = {},
 ): MapVolume {
   // Cada bloco e consultado muitas vezes: guarda a primeira resposta.
@@ -5462,6 +5472,8 @@ export function buildMapVolume(
   }
 
   // ---- o que cada bloco vira ----
+  const mountains = new Uint8Array(width * height);
+
   const kinds = new Uint8Array(width * height);
 
   for (let y = 0; y < height; y++) {
@@ -5484,6 +5496,11 @@ export function buildMapVolume(
 
         // Bloco com cara de chao (e o topo em cima dele): fica chao.
         if (masses[below * width + x] === 3) {
+          continue;
+        }
+
+        if (options.mountainModels && masses[below * width + x] === 1 && buildingIds[index] === 0) {
+          mountains[index] = 1;
           continue;
         }
 
@@ -5645,12 +5662,13 @@ export function buildMapVolume(
       parts.push(geometry);
     }
 
-    // Montanhas e rochedos: caixas com a face em pe e o topo deitado.
+    // Montanhas e rochedos: caixas com a face em pe e o topo deitado
+    // (sem mountainModels; com ele a montanha e um modelo a parte).
     parts.push(
       buildFoldGeometry(
         width,
         height,
-        (x, y) => masses[y * width + x] === 1,
+        (x, y) => !options.mountainModels && masses[y * width + x] === 1,
         maxWallRows,
         {
           style,
@@ -5688,6 +5706,7 @@ export function buildMapVolume(
     structures,
     details,
     buildings,
+    mountains,
   };
 }
 
@@ -6809,6 +6828,7 @@ export function keepTreesAndFences(
   };
 
   const keep = new Uint8Array(source.length);
+  const fences = new Uint8Array(source.length);
 
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
@@ -6836,6 +6856,10 @@ export function keepTreesAndFences(
         keep[y * width + x] = 1;
       }
 
+      if (fence) {
+        fences[y * width + x] = 1;
+      }
+
       if (fence && voxelDebug()) {
         const debugFences = ((globalThis as { __fences?: Map<number, number> }).__fences ??= new Map());
         const id = blockAt(x, base)?.metatileId ?? -1;
@@ -6855,10 +6879,11 @@ export function keepTreesAndFences(
   }
 
   return options.structures
-    ? { ...volume, kinds }
+    ? { ...volume, kinds, fences }
     : {
         ...volume,
         kinds,
+        fences,
         structures: emptyFoldGeometry(),
         details: emptyFoldGeometry(),
         buildings: [],
@@ -6866,7 +6891,7 @@ export function keepTreesAndFences(
 }
 
 /** Desenho de folhagem: 30%+ dos pixels verdes saturados. */
-function leafyArt(pixels: Uint8ClampedArray | undefined): boolean {
+export function leafyArt(pixels: Uint8ClampedArray | undefined): boolean {
   if (!pixels) {
     return false;
   }

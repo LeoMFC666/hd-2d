@@ -38,15 +38,16 @@ const SMOOTH_ENTITY_MOVEMENT =
 const VOXEL_FOLDING =
   true;
 
-// Terreno plano: sem dobra de montanhas, arvores, cercas e objetos em pe -
-// o mapa fica como o desenho original do GBA, e so as construcoes com
-// modelo proprio (ver buildings/) saem do chao. Base para modelar o
-// terreno peca por peca.
+// Terreno, em todos os jogos: a dobra nao deixa mais nada em pe alem das
+// arvores (cartao com a arvore inteira). Montanhas viram modelo 3D com o
+// desenho do mapa de textura (MountainModel), cercas viram modelo 3D
+// (buildings/FenceModel), placas, pedras e o resto ficam no desenho do
+// chao. O sistema antigo esta em backup/terreno-3d/ (e na branch
+// backup-terreno-3d).
 const FLAT_TERRAIN =
   true;
 
-// Sobre o plano: montanhas (caixas de pedra), casas sem modelo proprio
-// (dobradas) e ledges voltam em 3D.
+// Casas sem modelo proprio (dobradas) e ledges continuam em 3D.
 const MODEL_TERRAIN =
   true;
 
@@ -190,6 +191,7 @@ import {
   buildGroundGeometry,
   buildMapVolume,
   keepTreesAndFences,
+  leafyArt,
   buildPropGeometry,
   CELL_PROP,
   CELL_PROP_TOP,
@@ -205,6 +207,9 @@ import {
   WATER_BEHAVIORS,
   WATER_DEPTH,
 } from './VoxelFolding';
+
+import { buildMountainGeometry } from './MountainModel';
+import { buildEastWestFenceRun } from './buildings/FenceModel';
 
 import {
   animationLayers,
@@ -2997,6 +3002,7 @@ export class PlayerRenderer {
           rockDoorsAsMountains: this.stateAdapter.getFamily() === 'FRLG',
           underground: map.mapType === UNDERGROUND_MAP_TYPE,
           noThinMasses: FLAT_TERRAIN,
+          mountainModels: FLAT_TERRAIN,
         },
       );
 
@@ -3010,9 +3016,17 @@ export class PlayerRenderer {
         metatileIds[index] = blocks[index]?.metatileId ?? 0;
       }
 
+      const borderIds = this.readBorderMetatileIds(map);
+
+      // Terreno plano: so borda de arvores sobe (cartoes); borda de
+      // montanha fica no chao (a montanha do mapa e modelo proprio).
+      const leafyBorder =
+        borderIds.filter((id) => leafyArt(graphics.get(id)?.pixels)).length * 2 >= borderIds.length;
+
       const raised =
+        (!FLAT_TERRAIN || leafyBorder) &&
         isBorderRaised(
-          this.readBorderMetatileIds(map),
+          borderIds,
           metatileIds,
           volume.mask,
         );
@@ -3631,12 +3645,18 @@ export class PlayerRenderer {
     const stackShapes: StackShape[] = [];
     const modelPixel = modelPixelAt(composed.model, map.width, map.height);
 
+    // Cercas leste-oeste: modelo 3D (abaixo), fora dos cartoes.
+    const propKinds =
+      volume?.fences
+        ? volume.kinds.map((kind, index) => (volume.fences?.[index] ? 0 : kind))
+        : volume?.kinds;
+
     const propGeometry =
-      volume
+      volume && propKinds
         ? buildPropGeometry(
             map.width,
             map.height,
-            volume.kinds,
+            propKinds,
             (x, y) => volumeBlockAt?.(x, y),
             modelRowOpaque(composed.model, map.width, map.height),
             modelPixel,
@@ -3677,10 +3697,75 @@ export class PlayerRenderer {
       animation = animation.slice(0, 2);
     }
 
+    // Montanhas: modelo 3D com o desenho do mapa de textura (as duas
+    // camadas), e cercas leste-oeste: modelo 3D.
+    const mountainGeometry =
+      volume?.mountains
+        ? buildMountainGeometry(
+            map.width,
+            map.height,
+            (x, y) => volume.mountains?.[y * map.width + x] === 1,
+          )
+        : undefined;
+
+    const fenceModels: THREE.Group[] = [];
+
+    if (volume?.fences) {
+      for (let y = 0; y < map.height; y++) {
+        let x = 0;
+
+        while (x < map.width) {
+          if (!volume.fences[y * map.width + x]) {
+            x++;
+            continue;
+          }
+
+          const x0 = x;
+
+          while (x < map.width && volume.fences[y * map.width + x]) {
+            x++;
+          }
+
+          const model = buildEastWestFenceRun(x0, x - 1, y, modelPixel);
+
+          if (model) {
+            fenceModels.push(model);
+          }
+        }
+      }
+    }
+
     // Plano: o grupo so leva os modelos das construcoes.
     const voxelGroup =
       voxel?.group ??
-      (substituted.buildings.length > 0 ? new THREE.Group() : undefined);
+      (substituted.buildings.length > 0 || mountainGeometry || fenceModels.length > 0
+        ? new THREE.Group()
+        : undefined);
+
+    if (voxelGroup && mountainGeometry) {
+      const base = this.createFoldMesh(mountainGeometry, baseTexture, ORDER_STRUCTURES, true);
+      const overlay = this.createFoldMesh(mountainGeometry, overlayTexture, ORDER_STRUCTURES, true);
+
+      if (base) {
+        (base.material as THREE.MeshBasicMaterial).transparent = false;
+        (base.material as THREE.MeshBasicMaterial).alphaTest = 0;
+        voxelGroup.add(base);
+      }
+
+      if (overlay) {
+        overlay.position.y = 0.003;
+        overlay.renderOrder = ORDER_STRUCTURES + 1;
+        voxelGroup.add(overlay);
+      }
+    }
+
+    for (const model of fenceModels) {
+      voxelGroup?.add(model);
+
+      for (const mesh of (model.userData.upright ?? []) as THREE.Mesh[]) {
+        uprightMeshes.push(mesh);
+      }
+    }
 
     if (voxelGroup) {
       voxelGroup.position.set(

@@ -356,3 +356,183 @@ export function buildFenceRun(run: FenceRun, graphics: Gen3MetatileGraphics): TH
 
   return root;
 }
+
+/**
+ * Cerca leste-oeste como modelo 3D: no GBA ela e desenhada de frente (os
+ * mouroes e as travessas do tile). Do desenho saem as colunas dos
+ * mouroes (colunas de pixel quase cheias), as linhas das travessas
+ * (linhas quase cheias) e as cores; o modelo e feito de caixas nessas
+ * posicoes, em pe na base do tile, ao longo da fileira.
+ *
+ * artAt(px, py): pixel do desenho recortado (sem o chao), RGBA empacotado
+ * (0 = transparente), em pixels do mapa.
+ */
+export function buildEastWestFenceRun(
+  x0: number,
+  x1: number,
+  y: number,
+  artAt: (px: number, py: number) => number,
+): THREE.Group | undefined {
+  const width = (x1 - x0 + 1) * PX;
+  const top = y * PX;
+  // Sombra no chao (tom de grama/verde-agua) nao e cerca: cercas sao
+  // cinza, branco, madeira.
+  const raw = artAt;
+
+  artAt = (px, py) => {
+    const value = raw(px, py);
+    const r = value >>> 24;
+    const g = (value >>> 16) & 255;
+    const b = (value >>> 8) & 255;
+
+    return value !== 0 && g > r + 10 && g + 10 > b ? 0 : value;
+  };
+
+  const opaque = (px: number, row: number): boolean => artAt(x0 * PX + px, top + row) !== 0;
+
+  // Linhas com desenho: altura da cerca.
+  let firstRow = PX;
+  let lastRow = -1;
+
+  for (let row = 0; row < PX; row++) {
+    for (let px = 0; px < width; px++) {
+      if (opaque(px, row)) {
+        firstRow = Math.min(firstRow, row);
+        lastRow = Math.max(lastRow, row);
+        break;
+      }
+    }
+  }
+
+  if (lastRow < firstRow) {
+    return undefined;
+  }
+
+  const rows = lastRow - firstRow + 1;
+
+  // Mouroes: colunas com 70%+ das linhas da cerca.
+  const posts: Array<[number, number]> = [];
+
+  for (let px = 0; px < width; px++) {
+    let count = 0;
+
+    for (let row = firstRow; row <= lastRow; row++) {
+      count += opaque(px, row) ? 1 : 0;
+    }
+
+    if (count * 10 >= rows * 7) {
+      const last = posts[posts.length - 1];
+
+      if (last && last[1] === px - 1) {
+        last[1] = px;
+      } else {
+        posts.push([px, px]);
+      }
+    }
+  }
+
+  // Travessas: linhas quase cheias (95%+ das colunas: passam por tras dos
+  // mouroes e pelos vaos entre eles).
+  const rails: Array<[number, number]> = [];
+
+  for (let row = firstRow; row <= lastRow; row++) {
+    let count = 0;
+
+    for (let px = 0; px < width; px++) {
+      count += opaque(px, row) ? 1 : 0;
+    }
+
+    if (count * 100 >= width * 95) {
+      const last = rails[rails.length - 1];
+
+      if (last && last[1] === row - 1) {
+        last[1] = row;
+      } else {
+        rails.push([row, row]);
+      }
+    }
+  }
+
+  if (posts.length === 0 && rails.length === 0) {
+    return undefined;
+  }
+
+  // Cores: a mais comum (corpo), a mais escura (contorno), a mais clara.
+  const counts = new Map<number, number>();
+
+  for (let row = firstRow; row <= lastRow; row++) {
+    for (let px = 0; px < width; px++) {
+      const value = artAt(x0 * PX + px, top + row);
+
+      if (value !== 0) {
+        counts.set(value, (counts.get(value) ?? 0) + 1);
+      }
+    }
+  }
+
+  const rgb = (value: number): number[] => [value >>> 24, (value >>> 16) & 255, (value >>> 8) & 255];
+  const luma = (value: number): number => {
+    const [r, g, b] = rgb(value);
+
+    return r * 0.3 + g * 0.59 + b * 0.11;
+  };
+  const all = [...counts.entries()];
+  const dark = all.reduce((best, entry) => (luma(entry[0]) < luma(best[0]) ? entry : best))[0];
+  const light = all.reduce((best, entry) => (luma(entry[0]) > luma(best[0]) ? entry : best))[0];
+  const body = all.filter((entry) => entry[0] !== dark);
+  const main = (body.length ? body : all).reduce((best, entry) => (entry[1] > best[1] ? entry : best))[0];
+
+  // Frente na cor do corpo, topo no claro, contorno no escuro.
+  const front = toColor(rgb(main));
+  const side = toColor(rgb(main), 0.85);
+  const outline = toColor(rgb(dark));
+  const highlight = toColor(rgb(light));
+
+  // Base no pe do desenho; profundidade no meio da faixa de baixo do tile.
+  const base = lastRow + 1;
+  const heightOf = (row: number): number => (base - row) / PX;
+  const z = y + (lastRow + 1) / PX - 0.12;
+  const depth = POST;
+  const parts: THREE.BufferGeometry[] = [];
+
+  for (const [from, to] of posts) {
+    const left = x0 + from / PX;
+    const right = x0 + (to + 1) / PX;
+    // Topo do mourao: primeira linha com desenho nessas colunas.
+    let postTop = lastRow;
+
+    for (let row = firstRow; row <= lastRow; row++) {
+      let hit = false;
+
+      for (let px = from; px <= to && !hit; px++) {
+        hit = opaque(px, row);
+      }
+
+      if (hit) {
+        postTop = row;
+        break;
+      }
+    }
+
+    parts.push(coloredBox(left, right, 0, heightOf(postTop), z - depth / 2, z + depth / 2, front, side));
+    parts.push(
+      coloredBox(left - 0.004, right + 0.004, heightOf(postTop) - 0.02, heightOf(postTop) + 0.012, z - depth / 2 - 0.004, z + depth / 2 + 0.004, highlight, outline),
+    );
+  }
+
+  for (const [from, to] of rails) {
+    parts.push(
+      coloredBox(x0, x1 + 1, heightOf(to + 1), heightOf(from), z - RAIL / 2, z + RAIL / 2, front, side),
+    );
+  }
+
+  const root = new THREE.Group();
+  root.name = 'fence-ew';
+
+  const mesh = new THREE.Mesh(merge(parts), new THREE.MeshBasicMaterial({ vertexColors: true }));
+
+  root.add(mesh);
+  root.userData.upright = [mesh];
+
+  return root;
+}
