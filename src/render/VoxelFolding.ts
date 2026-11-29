@@ -1955,8 +1955,10 @@ function findRockMasses(
   // pontinhos soltos no ar.
   underground = false,
   noThinMasses = false,
+  // Recebe o veredito de pedra de cada bloco solido (desenho de pedra).
+  rockyOut?: Uint8Array,
 ): Uint8Array {
-  const rocky = new Uint8Array(width * height);
+  const rocky = rockyOut ?? new Uint8Array(width * height);
   // Bloco solido desenhado quase so com as cores do chao (areia cercada com
   // colisao, parede invisivel na grama).
   const groundLike = new Uint8Array(width * height);
@@ -5409,6 +5411,8 @@ export function buildMapVolume(
     }
   }
 
+  const rockyCells = new Uint8Array(width * height);
+
   const masses =
     style === 'outdoor'
       ? findRockMasses(
@@ -5419,7 +5423,8 @@ export function buildMapVolume(
           blockAt,
           provisional,
           options.underground === true,
-          options.noThinMasses === true,
+          options.noThinMasses === true && !options.mountainModels,
+          rockyCells,
         )
       : new Uint8Array(width * height);
 
@@ -5499,7 +5504,17 @@ export function buildMapVolume(
           continue;
         }
 
-        if (options.mountainModels && masses[below * width + x] === 1 && buildingIds[index] === 0) {
+        // Montanha: massa de pedra ou qualquer bloco solido com desenho de
+        // pedra (beiradas finas, rochedos soltos, a encosta debaixo da
+        // torre de Lavender) - tudo vira o modelo de relevo.
+        if (
+          options.mountainModels &&
+          buildingIds[index] === 0 &&
+          (masses[below * width + x] === 1 ||
+            (rockyCells[below * width + x] === 1 &&
+              masses[below * width + x] !== 3 &&
+              !leafyArt(blockAt(x, below)?.pixels)))
+        ) {
           mountains[index] = 1;
           continue;
         }
@@ -5685,6 +5700,48 @@ export function buildMapVolume(
         },
       ),
     );
+  }
+
+  // Bloco de pedra solto (placa, pedra, poste com desenho de pedra): so
+  // vira montanha em grupo de 3+ blocos; sozinho fica no chao.
+  if (options.mountainModels) {
+    const seen = new Uint8Array(width * height);
+
+    for (let start = 0; start < mountains.length; start++) {
+      if (!mountains[start] || seen[start]) {
+        continue;
+      }
+
+      const component = [start];
+      let rock = false;
+
+      seen[start] = 1;
+
+      for (let k = 0; k < component.length; k++) {
+        const cell = component[k];
+        const x = cell % width;
+        const y = (cell - x) / width;
+
+        rock ||= masses[cell] === 1;
+
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const nx = x + dx;
+          const ny = y + dy;
+          const next = ny * width + nx;
+
+          if (nx >= 0 && ny >= 0 && nx < width && ny < height && mountains[next] && !seen[next]) {
+            seen[next] = 1;
+            component.push(next);
+          }
+        }
+      }
+
+      if (!rock && component.length < 3) {
+        for (const cell of component) {
+          mountains[cell] = 0;
+        }
+      }
+    }
   }
 
   const structures =
