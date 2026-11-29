@@ -28,6 +28,7 @@
 
 import { chooseGroundSources } from './GroundSubstitution';
 import { KNOWN_STACKS } from './KnownStacks';
+import { KNOWN_TREES } from './KnownTrees';
 
 export interface FoldBlock {
   collision: number;
@@ -390,6 +391,9 @@ export interface FoldGeometryData {
   fullIndexCount: number;
 
   quadCount: number;
+
+  // Arvores reconstruidas (buildPropGeometry, modo simples).
+  treeAtlas?: TreeAtlas;
 }
 
 export type FoldStyle =
@@ -1756,6 +1760,7 @@ function massSideStrips(
   masses: Uint8Array,
   wallRows: number,
   metatileAt: (x: number, y: number) => number,
+  roofSides = false,
 ): (x0: number, x1: number, y1: number) => SideStrip | null {
   const solid = (x: number, y: number): boolean =>
     x >= 0 && y >= 0 && x < width && y < height && masses[y * width + x] === 1;
@@ -1862,11 +1867,57 @@ function massSideStrips(
     }
   }
 
+  // Laterais com a textura do TOPO da montanha (pedra sem contorno): o
+  // paredao da frente repetido de lado tinha os vincos e a beirada escura
+  // de cada coluna - a lateral parecia uma estante.
+  const roof: Array<SideStrip | null> = new Array(count).fill(null);
+
+  if (roofSides) {
+    for (let y = wallRows; y < height - 1; y++) {
+      for (let x = 1; x < width - 1; x++) {
+        const id = component[y * width + x];
+
+        if (id < 0 || roof[id]) {
+          continue;
+        }
+
+        let inside = true;
+
+        for (let row = y - wallRows; row <= y + 1 && inside; row++) {
+          for (let column = x - 1; column <= x + 1; column++) {
+            if (!solid(column, row)) {
+              inside = false;
+              break;
+            }
+          }
+        }
+
+        if (inside) {
+          roof[id] = { x0: x, x1: x, y1: y };
+        }
+      }
+    }
+  }
+
+  let anyRoof: SideStrip | null = null;
+
+  for (const strip of roof) {
+    anyRoof ??= strip;
+  }
+
   return (x0, _x1, y1) => {
     const id = component[y1 * width + x0];
 
     if (id < 0) {
       return null;
+    }
+
+    if (roofSides) {
+      const own = roof[id] ?? anyRoof;
+
+      if (own) {
+        return own;
+      }
     }
 
     // Trecho curto (1-3 colunas) repetido vira paineis de estante na
@@ -2651,6 +2702,9 @@ export function buildPropGeometry(
   pixelAt?: (px: number, py: number) => number,
   // Recebe as pilhas com silhueta (para as arvores da borda).
   shapesOut?: StackShape[],
+  // Arvores simples: cada arvore e um cartao reto de um periodo, em pe na
+  // base dela (sem silhueta por coluna de pixel).
+  simpleTrees = false,
 ): FoldGeometryData {
   const isObject = (x: number, y: number): boolean => {
     const kind = kinds[y * width + x];
@@ -3066,6 +3120,24 @@ export function buildPropGeometry(
         run.perRow = false;
         run.trimmedFrom = run.y1 + 1;
       }
+    }
+  }
+
+  if (simpleTrees) {
+    for (const run of runs) {
+      let first = run.y0;
+
+      while (first <= run.y1 && kinds[first * width + run.x] === CELL_PROP_TOP) {
+        first++;
+      }
+
+      // Mata sem repeticao medida: as arvores do FRLG tem 2 blocos de
+      // altura.
+      if (run.period === 0 && run.y1 - first + 1 >= 4) {
+        run.period = 2;
+      }
+
+      run.perRow = false;
     }
   }
 
@@ -3804,6 +3876,284 @@ export function buildPropGeometry(
   // cartao proprio).
   const runLines = new Map<ObjectRun, number[]>();
 
+  if (simpleTrees) {
+    runShapes.clear();
+
+  }
+
+  // ---- arvores reconstruidas (modo simples): cada arvore da pilha vira um
+  // cartao com o desenho LIMPO de uma arvore inteira, em pe na base dela.
+  // Corpo: o periodo da arvore da frente (nada a cobre). Ponta (o que a
+  // arvore sobe por cima da de tras): a cabeca da pilha, quando o topo esta
+  // no mapa, ou o que muda entre o periodo do miolo e o da frente. Os
+  // cartoes se sobrepoem como arvores de verdade - sem ponta pintada no
+  // cartao da arvore de tras. O desenho vai para um atlas proprio. ----
+  interface TreeSprite {
+    column: number;
+    tip: number;
+    span: number;
+
+    // Sem ponta e sem o topo da pilha no mapa: pode ser so o miolo (a
+    // frente da pilha continua fora do mapa ou num bloco de chao).
+    unsure?: boolean;
+  }
+
+  const treeQuads: Array<{ x: number; sprite: TreeSprite; basePx: number }> = [];
+  const reconstructed = new Set<ObjectRun>();
+  const spritePixels: Uint32Array[] = [];
+  const sprites = new Map<string, TreeSprite>();
+
+  if (simpleTrees && pixelAt) {
+    const pixel = (x: number, row: number, column: number): number =>
+      pixelAt(x * 16 + column, row);
+
+    const topBestOf = (run: ObjectRun): number => {
+      let best = run.topPx;
+
+      for (const dx of [-1, 1]) {
+        for (const other of runsByColumn[run.x + dx] ?? []) {
+          if (
+            other.group === run.group &&
+            other.topPx >= 0 &&
+            overlapping(run, other) &&
+            Math.abs(other.topPx - run.topPx) < run.period * 8
+          ) {
+            best = Math.min(best, other.topPx);
+          }
+        }
+      }
+
+      return best;
+    };
+
+    const slotKey = (run: ObjectRun, slotBottomPx: number): string => {
+      const rows: number[] = [];
+
+      for (let row = (slotBottomPx - run.period * 16) / 16; row < slotBottomPx / 16; row++) {
+        rows.push(row >= 0 && row < height ? blockAt(run.x, row)?.metatileId ?? -1 : -1);
+      }
+
+      return run.period + ':' + rows.join(',');
+    };
+
+    const interiorOf = (x: number, slotTop: number, span: number): Uint32Array => {
+      const out = new Uint32Array(span * 16);
+
+      for (let row = 0; row < span; row++) {
+        for (let column = 0; column < 16; column++) {
+          out[row * 16 + column] = pixel(x, slotTop + row, column);
+        }
+      }
+
+      return out;
+    };
+
+    // Pilhas com a frente no mapa e pelo menos duas arvores: sprite.
+    const build = (run: ObjectRun): TreeSprite | undefined => {
+      const span = run.period * 16;
+      // A cerca colada na base da mata (linhas aparadas) nao entra.
+      const end = run.trimmedFrom * 16;
+
+      if (run.trimmedFrom >= height || end - 2 * span < run.y0 * 16) {
+        return undefined;
+      }
+
+      const key = slotKey(run, end - span);
+      const known = sprites.get(key);
+
+      if (known) {
+        return known;
+      }
+
+      const body = end - span;
+      const inner = end - 2 * span;
+      const derived = new Uint32Array(span * 16);
+      let tip = 0;
+
+      for (let row = 0; row < span; row++) {
+        for (let column = 0; column < 16; column++) {
+          const a = pixel(run.x, inner + row, column);
+          const b = pixel(run.x, body + row, column);
+
+          if (a !== 0 && a !== b) {
+            derived[row * 16 + column] = a;
+            tip = Math.max(tip, span - row);
+          }
+        }
+      }
+
+      // Cabeca limpa no topo da pilha, quando o topo esta no mapa.
+      let head: Uint32Array | undefined;
+
+      if (tip > 0 && run.topPx >= 0 && run.y0 > 0) {
+        const top = topBestOf(run);
+        const trees = Math.round((end - top - tip) / span);
+        const headTop = end - trees * span - tip;
+
+        if (trees >= 2 && Math.abs(headTop - top) <= 3 && headTop >= run.y0 * 16 - 2) {
+          head = new Uint32Array(tip * 16);
+
+          for (let row = 0; row < tip; row++) {
+            for (let column = 0; column < 16; column++) {
+              head[row * 16 + column] = pixel(run.x, headTop + row, column);
+            }
+          }
+        }
+      }
+
+      const pixels = new Uint32Array((span + tip) * 16);
+
+      for (let row = 0; row < tip; row++) {
+        for (let column = 0; column < 16; column++) {
+          pixels[row * 16 + column] = head
+            ? head[row * 16 + column]
+            : derived[(span - tip + row) * 16 + column];
+        }
+      }
+
+      for (let row = 0; row < span; row++) {
+        for (let column = 0; column < 16; column++) {
+          pixels[(tip + row) * 16 + column] = pixel(run.x, body + row, column);
+        }
+      }
+
+      const unsure = tip === 0 && !(run.topPx >= 0 && run.y0 > 0);
+      const sprite: TreeSprite = { column: spritePixels.length, tip, span, unsure };
+
+      spritePixels.push(pixels);
+      sprites.set(key, sprite);
+
+      if (!unsure) {
+        registerTreeSprite(span, interiorOf(run.x, inner, span), pixels, tip);
+      }
+
+      return sprite;
+    };
+
+    // Sprite pelo desenho do periodo (outro mapa ou outra coluna).
+    const byArt = (x: number, slotTop: number, span: number): TreeSprite | undefined => {
+      const found = findTreeSprite(span, interiorOf(x, slotTop, span));
+
+      if (!found) {
+        return undefined;
+      }
+
+      const key = 'art:' + found.pixels.length + ':' + Array.from(found.pixels.subarray(0, 64)).join(',');
+      const known = sprites.get(key);
+
+      if (known) {
+        return known;
+      }
+
+      const sprite: TreeSprite = { column: spritePixels.length, tip: found.tip, span };
+
+      spritePixels.push(found.pixels);
+      sprites.set(key, sprite);
+
+      return sprite;
+    };
+
+    for (const run of runs) {
+      if (run.period > 0) {
+        build(run);
+      }
+    }
+
+    for (const run of runs) {
+      if (run.period === 0) {
+        continue;
+      }
+
+      const span = run.period * 16;
+      const end = run.trimmedFrom * 16;
+      const topEdge = run.y0 === 0 || run.topPx < 0;
+      const bottomEdge = run.trimmedFrom >= height;
+      const top = topEdge ? Number.NEGATIVE_INFINITY : topBestOf(run);
+      let sprite: TreeSprite | undefined;
+      let phase = 0;
+
+      let builtOwn: TreeSprite | undefined;
+
+      if (!bottomEdge) {
+        sprite = build(run);
+        builtOwn = sprite && !sprite.unsure ? sprite : undefined;
+        phase = end % span;
+      }
+
+      if (!bottomEdge && sprite && !sprite.unsure) {
+        // ok
+      } else {
+        const own = sprite;
+
+        sprite = undefined;
+        // Frente fora do mapa: acha a fase cujo periodo tem um sprite (pelos
+        // blocos ou pelo desenho).
+        for (const lookup of ['key', 'art']) {
+          for (let candidate = 0; candidate < span && !sprite; candidate += 16) {
+            for (let base = run.y0 * 16 + span + candidate; base <= end; base += span) {
+              const keyed = lookup === 'key' ? sprites.get(slotKey(run, base)) : undefined;
+
+              sprite =
+                lookup === 'key'
+                  ? keyed && !keyed.unsure
+                    ? keyed
+                    : undefined
+                  : byArt(run.x, base - span, span);
+
+              if (sprite) {
+                phase = base % span;
+                break;
+              }
+            }
+          }
+        }
+
+        if (!sprite && own) {
+          sprite = own;
+          builtOwn = own;
+          phase = end % span;
+        }
+      }
+
+      if (!sprite) {
+        continue;
+      }
+
+      const tip = sprite.tip;
+      // Frente aberta (fora do mapa ou num bloco de chao com o resto da
+      // arvore): arvores com base alem do fim da sequencia tambem entram.
+      const openFront = bottomEdge || sprite !== builtOwn;
+      let first = run.y0 * 16 + ((phase - run.y0 * 16) % span + span) % span;
+
+      if (first <= run.y0 * 16) {
+        first += span;
+      }
+
+      let count = 0;
+
+      for (let base = first; base - span < end && base <= end + (openFront ? span : 0); base += span) {
+
+        if (!topEdge && base - span - tip < top - 3) {
+          continue;
+        }
+
+        treeQuads.push({ x: run.x, sprite, basePx: base });
+        count++;
+      }
+
+      if (count > 0) {
+        reconstructed.add(run);
+      }
+    }
+  }
+
+  if (voxelDebug()) {
+    Object.assign(globalThis, {
+      __treeDebug: `reconstruidas ${reconstructed.size} de ${runs.filter((r) => r.period > 0).length} quads ${treeQuads.length}`,
+      __treeRuns: runs.filter((r) => r.period > 0 && !reconstructed.has(r)).map((r) => `x${r.x} y${r.y0}-${r.y1} p${r.period} top${r.topPx}`),
+    });
+  }
+
   const endOf = (run: ObjectRun): number =>
     runShapes.has(run) && run.period > 0 && run.y1 + 1 - run.trimmedFrom <= run.period
       ? (run.y1 + 1) * 16
@@ -3880,6 +4230,15 @@ export function buildPropGeometry(
   }
 
   for (const run of runs) {
+    if (reconstructed.has(run)) {
+      // O que foi aparado (cerca na base): cartao proprio.
+      if (run.trimmedFrom <= run.y1) {
+        columnUnits[run.x].push([run.trimmedFrom * 16, (run.y1 + 1) * 16]);
+      }
+
+      continue;
+    }
+
     const pieces = columnUnits[run.x];
     const topPx = run.y0 * 16;
 
@@ -3989,7 +4348,7 @@ export function buildPropGeometry(
     }
 
     const span = run.period * 16;
-    let phase = phaseOf(run);
+    let phase = simpleTrees ? endPx % span : phaseOf(run);
 
     // Sem topo em lugar nenhum: corta nas bordas dos tiles a partir da
     // base (a linha de baixo e tronco).
@@ -4206,7 +4565,226 @@ export function buildPropGeometry(
     indices: new Uint32Array(indices),
     fullIndexCount: indices.length,
     quadCount: indices.length / 6,
+    treeAtlas: buildTreeAtlas(treeQuads, spritePixels, sprites),
   };
+}
+
+// Arvores limpas ja montadas na sessao (todos os mapas), pelo desenho de
+// um periodo do miolo (corpo com a ponta da arvore da frente): serve as
+// pilhas e bordas sem frente no proprio mapa.
+const treeRegistry: Array<{
+  span: number;
+  interior: Uint32Array;
+  pixels: Uint32Array;
+  tip: number;
+}> = [];
+
+/** Registro atual (ferramenta que gera KnownTrees.ts). */
+export function exportTreeRegistry(): ReadonlyArray<{
+  span: number;
+  interior: Uint32Array;
+  pixels: Uint32Array;
+  tip: number;
+}> {
+  return treeRegistry;
+}
+
+/**
+ * Arvores conhecidas de todos os mapas das ROMs (KnownTrees.ts), em texto:
+ * paleta "rrggbb,..." e pixels como indices na paleta (base 36, 0 =
+ * transparente).
+ */
+export function seedTreeRegistry(
+  entries: ReadonlyArray<{ span: number; tip: number; palette: string; interior: string; pixels: string }>,
+): void {
+  for (const entry of entries) {
+    const palette = entry.palette.split(',').map((hex) => ((parseInt(hex, 16) << 8) | 0xff) >>> 0);
+    const decode = (text: string): Uint32Array => {
+      const out = new Uint32Array(text.length);
+
+      for (let index = 0; index < text.length; index++) {
+        const value = parseInt(text[index], 36);
+
+        out[index] = value === 0 ? 0 : palette[value - 1];
+      }
+
+      return out;
+    };
+
+    registerTreeSprite(entry.span, decode(entry.interior), decode(entry.pixels), entry.tip);
+  }
+}
+
+let treesSeeded = false;
+
+/** Arvore limpa cujo periodo do miolo e este desenho (90% dos pixels). */
+export function findTreeSprite(
+  span: number,
+  interior: Uint32Array,
+): { pixels: Uint32Array; tip: number; span: number } | undefined {
+  if (!treesSeeded) {
+    treesSeeded = true;
+    seedTreeRegistry(KNOWN_TREES);
+  }
+
+  let best: (typeof treeRegistry)[number] | undefined;
+  let bestScore = 0;
+
+  for (const entry of treeRegistry) {
+    if (entry.span !== span) {
+      continue;
+    }
+
+    let same = 0;
+    let total = 0;
+
+    for (let index = 0; index < interior.length; index++) {
+      if (interior[index] !== 0 || entry.interior[index] !== 0) {
+        total++;
+
+        if (interior[index] === entry.interior[index]) {
+          same++;
+        }
+      }
+    }
+
+    const score = total > 0 ? same / total : 0;
+
+    if (score > bestScore) {
+      best = entry;
+      bestScore = score;
+    }
+  }
+
+  return best && bestScore >= 0.9
+    ? { pixels: best.pixels, tip: best.tip, span: best.span }
+    : undefined;
+}
+
+function registerTreeSprite(
+  span: number,
+  interior: Uint32Array,
+  pixels: Uint32Array,
+  tip: number,
+): void {
+  for (const entry of treeRegistry) {
+    if (entry.span === span && entry.interior.every((value, index) => value === interior[index])) {
+      return;
+    }
+  }
+
+  treeRegistry.push({ span, interior, pixels, tip });
+
+  if (treeRegistry.length > 600) {
+    treeRegistry.splice(KNOWN_TREES.length, 1);
+  }
+}
+
+/** Atlas das arvores reconstruidas e os cartoes que o usam. */
+function buildTreeAtlas(
+  quads: Array<{ x: number; sprite: { column: number; tip: number; span: number }; basePx: number }>,
+  sprites: Uint32Array[],
+  byKey: Map<string, { column: number; tip: number; span: number }>,
+): TreeAtlas | undefined {
+  if (quads.length === 0) {
+    return undefined;
+  }
+
+  const spriteByKey = new Map<string, { pixels: Uint32Array; tip: number; span: number }>();
+
+  for (const [key, sprite] of byKey) {
+    spriteByKey.set(key, { pixels: sprites[sprite.column], tip: sprite.tip, span: sprite.span });
+  }
+
+  let atlasRows = 16;
+
+  for (const pixels of sprites) {
+    atlasRows = Math.max(atlasRows, pixels.length / 16);
+  }
+
+  const atlasWidth = sprites.length * 16;
+  const data = new Uint8ClampedArray(atlasWidth * atlasRows * 4);
+
+  // Linha 0 do desenho no fim do buffer (mesma convencao da textura dos
+  // modelos: a primeira linha do buffer e a de baixo).
+  sprites.forEach((pixels, index) => {
+    const rows = pixels.length / 16;
+
+    for (let row = 0; row < rows; row++) {
+      for (let column = 0; column < 16; column++) {
+        const value = pixels[row * 16 + column];
+
+        if (value === 0) {
+          continue;
+        }
+
+        const offset = ((atlasRows - 1 - row) * atlasWidth + index * 16 + column) * 4;
+
+        data[offset] = value >>> 24;
+        data[offset + 1] = (value >>> 16) & 255;
+        data[offset + 2] = (value >>> 8) & 255;
+        data[offset + 3] = 255;
+      }
+    }
+  });
+
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const colors: number[] = [];
+  const indices: number[] = [];
+  const insetU = 0.001 / atlasWidth;
+  const insetV = 0.001 / atlasRows;
+
+  for (const quad of quads) {
+    const rows = quad.sprite.span + quad.sprite.tip;
+    const z = quad.basePx / 16 - 1 + PROP_OBJECT_Z;
+    const uLeft = (quad.sprite.column * 16) / atlasWidth + insetU;
+    const uRight = (quad.sprite.column * 16 + 16) / atlasWidth - insetU;
+    const vTop = 1 - insetV;
+    const vBottom = (atlasRows - rows) / atlasRows + insetV;
+    const base = positions.length / 3;
+
+    positions.push(
+      quad.x, 0, z,
+      quad.x + 1, 0, z,
+      quad.x + 1, rows / 16, z,
+      quad.x, rows / 16, z,
+    );
+
+    uvs.push(uLeft, vBottom, uRight, vBottom, uRight, vTop, uLeft, vTop);
+
+    for (let corner = 0; corner < 4; corner++) {
+      colors.push(1, 1, 1);
+    }
+
+    indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  }
+
+  return {
+    pixels: data,
+    width: atlasWidth,
+    height: atlasRows,
+    sprites: spriteByKey,
+    geometry: {
+      positions: new Float32Array(positions),
+      uvs: new Float32Array(uvs),
+      colors: new Float32Array(colors),
+      indices: new Uint32Array(indices),
+      fullIndexCount: indices.length,
+      quadCount: indices.length / 6,
+    },
+  };
+}
+
+export interface TreeAtlas {
+  pixels: Uint8ClampedArray;
+  width: number;
+  height: number;
+  geometry: FoldGeometryData;
+
+  // Desenho limpo de cada coluna de arvore ("periodo:ids dos blocos de um
+  // periodo"): linhas de cima para baixo, 16 de largura (RGBA empacotado).
+  sprites: Map<string, { pixels: Uint32Array; tip: number; span: number }>;
 }
 
 /**
@@ -4758,11 +5336,46 @@ export function buildMapVolume(
         )
       : new Int32Array(width * height);
 
+  // Caverna nao tem predio: a parede de gelo da Icefall Cave virava um
+  // predio do tamanho do mapa, com pilares e paredoes inclinados.
+  if (options.underground) {
+    buildingIds.fill(0);
+  }
+
+  // Mata com porta (a entrada da caverna no meio das arvores de Sevii):
+  // quase toda de natureza, ela virava um predio - uma caixa verde com as
+  // arvores pintadas nas paredes. Volta a ser mata.
+  if (style === 'outdoor') {
+    const cellsOf = new Map<number, number>();
+    const natureOf = new Map<number, number>();
+
+    for (let index = 0; index < buildingIds.length; index++) {
+      const id = buildingIds[index];
+
+      if (id !== 0) {
+        cellsOf.set(id, (cellsOf.get(id) ?? 0) + 1);
+
+        if (natural[index] !== 0 || leafyArt(blockAt(index % width, Math.floor(index / width))?.pixels)) {
+          natureOf.set(id, (natureOf.get(id) ?? 0) + 1);
+        }
+      }
+    }
+
+    for (let index = 0; index < buildingIds.length; index++) {
+      const id = buildingIds[index];
+
+      if (id !== 0 && (natureOf.get(id) ?? 0) * 10 >= (cellsOf.get(id) ?? 1) * 6) {
+        buildingIds[index] = 0;
+      }
+    }
+  }
+
   // Rochedo com porta de caverna: como predio ele ganhava telhado de duas
   // aguas e fachadas por coluna (as Ilhas Seafoam viravam cristais
   // pontudos); sem nenhum bloco da cidade, vira montanha como os outros.
   if (style === 'outdoor' && options.rockDoorsAsMountains) {
     const city = new Map<number, number>();
+    const total = new Map<number, number>();
 
     for (let index = 0; index < buildingIds.length; index++) {
       const id = buildingIds[index];
@@ -4771,11 +5384,16 @@ export function buildMapVolume(
         const secondary = blockAt(index % width, Math.floor(index / width))?.secondary === true;
 
         city.set(id, (city.get(id) ?? 0) + (secondary ? 1 : 0));
+        total.set(id, (total.get(id) ?? 0) + 1);
       }
     }
 
+    // Montanha com uma ruina pequena no alto (Tanoby): quase toda de pedra,
+    // como predio ela virava pilares altos.
     for (let index = 0; index < buildingIds.length; index++) {
-      if (buildingIds[index] !== 0 && city.get(buildingIds[index]) === 0) {
+      const id = buildingIds[index];
+
+      if (id !== 0 && (city.get(id) ?? 0) * 4 < (total.get(id) ?? 0) && (city.get(id) ?? 0) <= 16) {
         buildingIds[index] = 0;
       }
     }
@@ -5038,7 +5656,14 @@ export function buildMapVolume(
           style,
           overlayOnly,
           boxes: true,
-          sideStripFor: massSideStrips(width, height, masses, maxWallRows, metatileAt),
+          sideStripFor: massSideStrips(
+            width,
+            height,
+            masses,
+            maxWallRows,
+            metatileAt,
+            options.noThinMasses === true && options.underground !== true,
+          ),
         },
       ),
     );
@@ -6238,6 +6863,36 @@ export function keepTreesAndFences(
         details: emptyFoldGeometry(),
         buildings: [],
       };
+}
+
+/** Desenho de folhagem: 30%+ dos pixels verdes saturados. */
+function leafyArt(pixels: Uint8ClampedArray | undefined): boolean {
+  if (!pixels) {
+    return false;
+  }
+
+  let leaf = 0;
+  let total = 0;
+
+  for (let offset = 0; offset < pixels.length; offset += 4) {
+    if (pixels[offset + 3] < 128) {
+      continue;
+    }
+
+    total++;
+
+    const r = pixels[offset];
+    const g = pixels[offset + 1];
+    const b = pixels[offset + 2];
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+
+    if (max > 0 && (max - min) * 10 >= max * 3 && g === max && g > b + 16) {
+      leaf++;
+    }
+  }
+
+  return total > 0 && leaf * 10 >= total * 3;
 }
 
 // Cercas do tileset primario do FRLG (branca, madeira).

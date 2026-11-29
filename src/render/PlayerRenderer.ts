@@ -194,7 +194,9 @@ import {
   CELL_PROP,
   CELL_PROP_TOP,
   mergeFoldGeometries,
+  findTreeSprite,
   type StackShape,
+  type TreeAtlas,
   type VolumeBlock,
   findGroundCell,
   markRocksInWater,
@@ -1628,6 +1630,9 @@ export class PlayerRenderer {
     // Chao debaixo de um bloco de objeto do mapa (o mesmo da textura de
     // chao debaixo das matas), 16x16 RGBA de cima para baixo.
     groundUnder: (cell: number) => Uint8ClampedArray | undefined,
+    // Arvores reconstruidas do mapa: o cartao da borda usa o mesmo desenho
+    // limpo (uma arvore inteira por periodo).
+    treeSprites?: TreeAtlas['sprites'],
   ): void {
     const key =
       this.createMapKey(map.mapGroup, map.mapNumber);
@@ -1646,19 +1651,6 @@ export class PlayerRenderer {
     const borderHeight = Math.max(1, map.borderHeight);
 
     if (borderIds.length < borderWidth * borderHeight) {
-      return;
-    }
-
-    const shape =
-      findBorderCardShape(
-        shapes,
-        (x, y) => metatileIds[y * map.width + x],
-        borderIds,
-        borderWidth,
-        borderHeight,
-      );
-
-    if (!shape) {
       return;
     }
 
@@ -1714,6 +1706,27 @@ export class PlayerRenderer {
             0xff) >>> 0
         : 0;
     };
+
+    const spriteCard =
+      FLAT_TERRAIN
+        ? bakeSpriteBorderCard(treeSprites ?? new Map(), borderIds, borderWidth, borderHeight, (px, py) => artAt(px, py))
+        : undefined;
+
+    const shape =
+      spriteCard
+        ? { linePx: 0, spanPx: 0, offsets: new Uint8Array(0) }
+        : findBorderCardShape(
+            shapes,
+            (x, y) => metatileIds[y * map.width + x],
+            borderIds,
+            borderWidth,
+            borderHeight,
+          );
+
+    if (!shape) {
+      return;
+    }
+
 
     // Chao do padding debaixo dessas arvores: o mesmo chao que o mapa poe
     // debaixo da mata (o tile de chao "mais comum" do mapa pode ser o
@@ -1800,7 +1813,7 @@ export class PlayerRenderer {
     }
 
     const baked =
-      bakeBorderCard(shape, borderWidth, artAt);
+      spriteCard ?? { ...bakeBorderCard(shape, borderWidth, artAt), linePx: shape.linePx, spanPx: shape.spanPx };
 
     const texture =
       this.createMapTexture(baked.pixels, baked.width, baked.height);
@@ -1812,8 +1825,8 @@ export class PlayerRenderer {
     this.borderCards.set(key, {
       texture,
       layout: {
-        linePx: shape.linePx,
-        spanPx: shape.spanPx,
+        linePx: baked.linePx,
+        spanPx: baked.spanPx,
         heightPx: baked.height,
       },
     });
@@ -3042,22 +3055,34 @@ export class PlayerRenderer {
     const details =
       this.createFoldMesh(volume.details, modelTexture, ORDER_PROPS, false);
 
-    for (const mesh of [structures, props, details]) {
+    // Arvores reconstruidas: atlas proprio.
+    const atlas = propGeometry.treeAtlas;
+    const atlasTexture = atlas
+      ? this.createMapTexture(atlas.pixels, atlas.width, atlas.height)
+      : undefined;
+    const trees =
+      atlas && atlasTexture
+        ? this.createFoldMesh(atlas.geometry, atlasTexture, ORDER_PROPS, false)
+        : null;
+
+    for (const mesh of [structures, props, details, trees]) {
       if (mesh) {
         group.add(mesh);
       }
     }
 
     if (group.children.length === 0) {
+      atlasTexture?.dispose();
+
       return undefined;
     }
 
-    // Textura dos modelos: liberada junto com o grupo.
-    group.userData.textures = [modelTexture];
+    // Texturas: liberadas junto com o grupo.
+    group.userData.textures = atlasTexture ? [modelTexture, atlasTexture] : [modelTexture];
 
     return {
       group,
-      propMeshes: props ? [props] : [],
+      propMeshes: [props, trees].filter((mesh): mesh is THREE.Mesh => !!mesh),
     };
   }
 
@@ -3616,6 +3641,7 @@ export class PlayerRenderer {
             modelRowOpaque(composed.model, map.width, map.height),
             modelPixel,
             stackShapes,
+            FLAT_TERRAIN,
           )
         : undefined;
 
@@ -3632,6 +3658,7 @@ export class PlayerRenderer {
 
           return id === undefined ? undefined : data.graphics.get(id)?.basePixels;
         },
+        propGeometry?.treeAtlas?.sprites,
       );
     }
 
@@ -4573,4 +4600,89 @@ export class PlayerRenderer {
     this.container.innerHTML =
       '';
   }
+}
+/**
+ * Cartao da borda com as arvores reconstruidas: para cada coluna da borda,
+ * o desenho limpo da arvore com os mesmos blocos (na fase em que todas as
+ * colunas tem desenho). Linha 0 do buffer = base da arvore.
+ */
+function bakeSpriteBorderCard(
+  sprites: TreeAtlas['sprites'],
+  borderIds: readonly number[],
+  borderWidth: number,
+  borderHeight: number,
+  // Pixel do desenho da borda (padrao), RGBA empacotado.
+  artAt: (px: number, py: number) => number,
+): { pixels: Uint8ClampedArray; width: number; height: number; linePx: number; spanPx: number } | undefined {
+  const span = borderHeight * 16;
+
+  for (let rotation = 0; rotation < borderHeight; rotation++) {
+    const columns: Array<{ pixels: Uint32Array; tip: number; span: number }> = [];
+
+    for (let bx = 0; bx < borderWidth; bx++) {
+      const ids: number[] = [];
+
+      for (let k = 0; k < borderHeight; k++) {
+        ids.push(borderIds[((rotation + k) % borderHeight) * borderWidth + bx]);
+      }
+
+      let sprite = sprites.get(borderHeight + ':' + ids.join(','));
+
+      if (!sprite) {
+        const interior = new Uint32Array(span * 16);
+
+        for (let row = 0; row < span; row++) {
+          for (let column = 0; column < 16; column++) {
+            interior[row * 16 + column] = artAt(bx * 16 + column, (rotation * 16 + row) % span);
+          }
+        }
+
+        sprite = findTreeSprite(span, interior);
+      }
+
+      if (!sprite) {
+        break;
+      }
+
+      columns.push(sprite);
+    }
+
+    if (columns.length !== borderWidth) {
+      continue;
+    }
+
+    let height = span;
+
+    for (const column of columns) {
+      height = Math.max(height, column.span + column.tip);
+    }
+
+    const width = borderWidth * 16;
+    const pixels = new Uint8ClampedArray(width * height * 4);
+
+    columns.forEach((column, bx) => {
+      const rows = column.span + column.tip;
+
+      for (let t = 0; t < rows; t++) {
+        for (let c = 0; c < 16; c++) {
+          const value = column.pixels[(rows - 1 - t) * 16 + c];
+
+          if (value === 0) {
+            continue;
+          }
+
+          const offset = (t * width + bx * 16 + c) * 4;
+
+          pixels[offset] = value >>> 24;
+          pixels[offset + 1] = (value >>> 16) & 255;
+          pixels[offset + 2] = (value >>> 8) & 255;
+          pixels[offset + 3] = 255;
+        }
+      }
+    });
+
+    return { pixels, width, height, linePx: rotation * 16, spanPx: span };
+  }
+
+  return undefined;
 }
