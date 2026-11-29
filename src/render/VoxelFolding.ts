@@ -6027,6 +6027,52 @@ export function keepTreesAndFences(
     return total > 0 && leaf * 10 >= total * 3;
   };
 
+  // Pedra (marrom/oliva quase inteiro) ou agua (azul) em fileira nao e
+  // cerca: as beiradas de penhasco de Lavender e One Island ficavam em pe
+  // como serrote.
+  const rockOrWater = (x: number, y: number): boolean => {
+    const pixels = blockAt(x, y)?.pixels;
+
+    if (!pixels) {
+      return false;
+    }
+
+    let brown = 0;
+    let blue = 0;
+    let total = 0;
+
+    for (let offset = 0; offset < pixels.length; offset += 4) {
+      const r = pixels[offset] / 255;
+      const g = pixels[offset + 1] / 255;
+      const b = pixels[offset + 2] / 255;
+      const max = Math.max(r, g, b);
+      const min = Math.min(r, g, b);
+      const saturation = max > 0 ? (max - min) / max : 0;
+      let hue = 0;
+
+      if (max !== min) {
+        hue =
+          max === r
+            ? (60 * ((g - b) / (max - min)) + 360) % 360
+            : max === g
+              ? 60 * ((b - r) / (max - min)) + 120
+              : 60 * ((r - g) / (max - min)) + 240;
+      }
+
+      total++;
+
+      if (saturation >= 0.15 && (hue < 70 || hue >= 340)) {
+        brown++;
+      }
+
+      if (saturation >= 0.3 && hue >= 190 && hue < 260) {
+        blue++;
+      }
+    }
+
+    return brown * 10 >= total * 7 || blue * 10 >= total * 6;
+  };
+
   const sameRun = (x: number, y: number, dx: number, dy: number): number => {
     const id = blockAt(x, y)?.metatileId;
     let count = 1;
@@ -6065,12 +6111,20 @@ export function keepTreesAndFences(
       const fence =
         !tree &&
         !underground &&
+        !rockOrWater(x, base) &&
         (FENCE_METATILES.has(blockAt(x, base)?.metatileId ?? -1) ||
           sameRun(x, base, 1, 0) >= 3 ||
           sameRun(x, base, 0, 1) >= 3);
 
       if (tree || fence) {
         keep[y * width + x] = 1;
+      }
+
+      if (fence && voxelDebug()) {
+        const debugFences = ((globalThis as { __fences?: Map<number, number> }).__fences ??= new Map());
+        const id = blockAt(x, base)?.metatileId ?? -1;
+
+        debugFences.set(id, (debugFences.get(id) ?? 0) + 1);
       }
     }
   }

@@ -491,6 +491,8 @@ export function composeMapTextures(
   kinds: Uint8Array,
   sources: Int32Array,
   artAt: (x: number, y: number) => CellArt | undefined,
+  // Quinas arredondadas das caixas viram pedra (ver fillGroundEdges).
+  squareStructureEdges = false,
 ): ComposedTextures {
   const size = width * TILE * height * TILE * 4;
   const groundBase = new Uint8ClampedArray(size);
@@ -649,7 +651,34 @@ export function composeMapTextures(
       }
 
       if (kind === KIND_STRUCTURE) {
-        writeCell(model, width, height, x, y, art.merged);
+        // Beirada arredondada (rochedo, quina de montanha): o chao em volta
+        // da pedra, no proprio bloco, vira pedra - a caixa e reta, e com
+        // grama no topo a lateral de pedra parecia uma laje solta em pe.
+        const source = sources[index];
+
+        // So sobre grama: areia e pedra clara usam as mesmas cores do topo
+        // da montanha (o topo virava areia esticada).
+        if (source >= 0 && squareStructureEdges && groundHue(source) >= 0) {
+          const outside = (nx: number, ny: number): boolean =>
+            nx >= 0 &&
+            ny >= 0 &&
+            nx < width &&
+            ny < height &&
+            kinds[ny * width + nx] !== KIND_STRUCTURE &&
+            kinds[ny * width + nx] !== KIND_STRUCTURE_TOP;
+
+          scratch.set(art.merged);
+          fillGroundEdges(scratch, groundColors(source), [
+            outside(x - 1, y),
+            outside(x + 1, y),
+            outside(x, y - 1),
+            outside(x, y + 1),
+          ]);
+          writeCell(model, width, height, x, y, scratch);
+        } else {
+          writeCell(model, width, height, x, y, art.merged);
+        }
+
         continue;
       }
 
@@ -708,6 +737,100 @@ export function composeMapTextures(
 
 // Matiz do chao das matas no desenho (verde-azulado entre as copas).
 const FOREST_FLOOR_HUE = 155;
+
+/**
+ * Pixels de chao ligados a borda do bloco trocados pelo pixel de pedra mais
+ * proximo na mesma linha (ou coluna): a quina arredondada fica reta.
+ */
+function fillGroundEdges(
+  cell: Uint8ClampedArray,
+  colors: Set<number>,
+  // Lados (oeste, leste, norte, sul) que dao para fora da caixa: so deles
+  // o chao entra.
+  open: readonly boolean[],
+): void {
+  const probe = new Uint8ClampedArray(cell);
+  const isGround = (pixel: number): boolean =>
+    probe[pixel * 4 + 3] >= 128 &&
+    colors.has((probe[pixel * 4] << 16) | (probe[pixel * 4 + 1] << 8) | probe[pixel * 4 + 2]);
+  const stack: number[] = [];
+  const seen = new Uint8Array(TILE * TILE);
+  const seed = (pixel: number): void => {
+    if (!seen[pixel] && isGround(pixel)) {
+      seen[pixel] = 1;
+      stack.push(pixel);
+    }
+  };
+
+  for (let i = 0; i < TILE; i++) {
+    if (open[0]) seed(i * TILE);
+    if (open[1]) seed(i * TILE + TILE - 1);
+    if (open[2]) seed(i);
+    if (open[3]) seed((TILE - 1) * TILE + i);
+  }
+
+  while (stack.length > 0) {
+    const pixel = stack.pop() as number;
+    const px = pixel % TILE;
+    const py = (pixel - px) / TILE;
+
+    probe[pixel * 4 + 3] = 0;
+
+    if (px > 0) seed(pixel - 1);
+    if (px < TILE - 1) seed(pixel + 1);
+    if (py > 0) seed(pixel - TILE);
+    if (py < TILE - 1) seed(pixel + TILE);
+  }
+
+  let kept = 0;
+
+  for (let pixel = 0; pixel < TILE * TILE; pixel++) {
+    if (probe[pixel * 4 + 3] >= 128) {
+      kept++;
+    }
+  }
+
+  // Bloco quase todo chao: fica como esta (nao ha pedra para esticar).
+  if (kept < TILE * 2) {
+    return;
+  }
+
+  const copy = (to: number, from: number): void => {
+    cell[to * 4] = probe[from * 4];
+    cell[to * 4 + 1] = probe[from * 4 + 1];
+    cell[to * 4 + 2] = probe[from * 4 + 2];
+    cell[to * 4 + 3] = 255;
+  };
+
+  for (let pixel = 0; pixel < TILE * TILE; pixel++) {
+    if (probe[pixel * 4 + 3] >= 128 || cell[pixel * 4 + 3] < 128) {
+      continue;
+    }
+
+    const px = pixel % TILE;
+    const py = (pixel - px) / TILE;
+    let found = -1;
+
+    for (let d = 1; d < TILE && found < 0; d++) {
+      for (const [qx, qy] of [[px - d, py], [px + d, py], [px, py - d], [px, py + d]]) {
+        if (
+          qx >= 0 &&
+          qy >= 0 &&
+          qx < TILE &&
+          qy < TILE &&
+          probe[(qy * TILE + qx) * 4 + 3] >= 128
+        ) {
+          found = qy * TILE + qx;
+          break;
+        }
+      }
+    }
+
+    if (found >= 0) {
+      copy(pixel, found);
+    }
+  }
+}
 
 /** Desenho de arvore: pelo menos 40% dos pixels sao folha (verde-amarelado). */
 function isTreeArt(pixels: Uint8ClampedArray): boolean {

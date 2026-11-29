@@ -3308,6 +3308,7 @@ export class PlayerRenderer {
         kinds,
         sources,
         artAt,
+        FLAT_TERRAIN,
       );
 
     const layers =
