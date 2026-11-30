@@ -163,18 +163,25 @@ export class Art {
   /** Recorte cru, de cima para baixo (pixels fora da arte: transparentes). */
   cut(x: number, y: number, w: number, h: number): Uint8Array {
     const out = new Uint8Array(w * h * 4);
+    // Linha inteira de uma vez (pixel a pixel era o mais lento da montagem).
+    const x0 = Math.max(0, x);
+    const x1 = Math.min(this.width, x + w);
+
+    if (x1 <= x0) {
+      return out;
+    }
 
     for (let row = 0; row < h; row++) {
-      for (let col = 0; col < w; col++) {
-        const sx = x + col;
-        const sy = y + row;
+      const sy = y + row;
 
-        if (sx < 0 || sy < 0 || sx >= this.width || sy >= this.height) {
-          continue;
-        }
-
-        out.set(this.rgba.subarray(this.offset(sx, sy), this.offset(sx, sy) + 4), (row * w + col) * 4);
+      if (sy < 0 || sy >= this.height) {
+        continue;
       }
+
+      out.set(
+        this.rgba.subarray(this.offset(x0, sy), this.offset(x1 - 1, sy) + 4),
+        (row * w + (x0 - x)) * 4,
+      );
     }
 
     return out;

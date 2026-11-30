@@ -192,18 +192,12 @@ import {
 
 import {
   buildGroundGeometry,
-  buildMapVolume,
-  keepTreesAndFences,
-  leafyArt,
-  buildPropGeometry,
   CELL_PROP,
   CELL_PROP_TOP,
   mergeFoldGeometries,
   findTreeSprite,
   type StackShape,
   type TreeAtlas,
-  type VolumeBlock,
-  findGroundCell,
   markRocksInWater,
   type FoldGeometryData,
   type MapVolume,
@@ -211,12 +205,17 @@ import {
   WATER_DEPTH,
 } from './VoxelFolding';
 
-import { MOUNTAIN_STEPS, buildMountainGeometry } from './MountainModel';
+import { MOUNTAIN_STEPS } from './MountainModel';
+import {
+  computeMap,
+  type MapComputeGraphics,
+  type MapComputeInput,
+  type MapComputeResult,
+} from './MapCompute';
 import { buildEastWestFenceRun } from './buildings/FenceModel';
 
 import {
   animationLayers,
-  composeMapTextures,
   cutoutTile,
   modelPixelAt,
   modelRowOpaque,
@@ -224,7 +223,6 @@ import {
   RECIPE_OVERLAY,
   tileColors,
   type AnimationLayer,
-  type CellArt,
 } from './GroundSubstitution';
 
 import type {
@@ -239,8 +237,8 @@ import {
   bakeBorderCard,
   buildPadding,
   findBorderCardShape,
-  isBorderRaised,
   type BorderCardLayout,
+  type PaddingMeshData,
   type WorldRelief,
   type PaddingMapInput,
 } from './PaddingBuilder';
@@ -355,6 +353,21 @@ interface EntityMotion {
   live: LiveSpriteState;
   previousX: number;
   previousZ: number;
+}
+
+type MapRenderData =
+  NonNullable<
+    ReturnType<
+      Gen3StateAdapter['getMapRenderData']
+    >
+  >;
+
+// Mapa lido e com as construcoes trocadas pelos modelos, esperando o
+// worker (MapCompute) para virar MapVisual.
+interface PreparedMap {
+  renderData: MapRenderData;
+  substituted: ReturnType<typeof substituteBuildings>;
+  data: MapRenderData;
 }
 
 interface MapVisual {
@@ -1321,14 +1334,15 @@ export class PlayerRenderer {
     maps: MapDefinition[],
     activeMap: MapDefinition | null,
   ): void {
-    this.disposeWorldBorder();
-
     // Interior, caverna e base secreta nao recebem padding: no jogo
     // original o que existe fora deles e preto mesmo.
     if (
       !activeMap ||
       !this.mapAcceptsPadding(activeMap)
     ) {
+      this.latestPaddingJob = -1;
+      this.disposeWorldBorder();
+
       return;
     }
 
@@ -1378,29 +1392,72 @@ export class PlayerRenderer {
       });
     }
 
-    const reliefOut: { relief?: WorldRelief } = {};
+    const mountains: Record<string, Uint8Array> = {};
 
+    for (const input of inputs) {
+      const cells = this.mapMountains.get(input.key);
+
+      if (cells) {
+        mountains[input.key] = cells;
+      }
+    }
+
+    const job = {
+      inputs,
+      radius: MAP_PADDING_METATILES,
+      raisedHeight: VOXEL_MAX_WALL_ROWS,
+      mountains,
+    };
+
+    const apply = (meshes: PaddingMeshData[], relief: WorldRelief | undefined): void => {
+      this.disposeWorldBorder();
+
+      if (relief) {
+        this.applyWorldRelief(relief, inputs);
+      }
+
+      this.applyWorldBorder(meshes, definitions);
+    };
+
+    const worker = this.getMapWorker();
+
+    // No worker o padding antigo fica na tela ate o novo chegar (sem
+    // piscar); so o pedido mais recente e aplicado.
+    if (worker) {
+      const id = ++this.mapJobId;
+
+      this.latestPaddingJob = id;
+      this.pendingPaddingJobs.set(id, (result) => {
+        if (id === this.latestPaddingJob) {
+          apply(result.meshes, result.relief);
+        }
+      });
+      worker.postMessage({ id, kind: 'padding', input: job });
+
+      return;
+    }
+
+    const reliefOut: { relief?: WorldRelief } = {};
     const meshes =
       buildPadding(
         inputs,
         MAP_PADDING_METATILES,
         VOXEL_MAX_WALL_ROWS,
         (index, x, z) => {
-          const input = inputs[index];
-          const mountains = this.mapMountains.get(input.key);
+          const cells = mountains[inputs[index].key];
 
-          return !!mountains && mountains[z * input.width + x] === 1;
+          return !!cells && cells[z * inputs[index].width + x] === 1;
         },
         reliefOut,
       );
 
-    // Modelos de montanha dos mapas com as alturas do relevo do mundo: na
-    // emenda com o padding e com o mapa vizinho, a mesma altura (sem
-    // fresta).
-    if (reliefOut.relief) {
-      this.applyWorldRelief(reliefOut.relief, inputs);
-    }
+    apply(meshes, reliefOut.relief);
+  }
 
+  private applyWorldBorder(
+    meshes: PaddingMeshData[],
+    definitions: Map<string, MapDefinition>,
+  ): void {
     for (
       const data of meshes
     ) {
@@ -2724,7 +2781,8 @@ export class PlayerRenderer {
     if (
       this.queuedMaps.has(
         key,
-      )
+      ) ||
+      this.pendingMapKeys.has(key)
     ) {
       return;
     }
@@ -2738,8 +2796,157 @@ export class PlayerRenderer {
     );
   }
 
+  /**
+   * Monta um mapa: a parte leve aqui, a pesada (MapCompute) no worker; o
+   * resultado volta em onMapWorkerMessage. Sem worker, tudo aqui mesmo.
+   */
+  private startMapBuild(
+    map: MapDefinition,
+  ): void {
+    const prepared =
+      this.prepareMapBuild(map);
+
+    if (!prepared) {
+      return;
+    }
+
+    const input =
+      this.mapComputeInput(map, prepared);
+
+    const worker =
+      this.getMapWorker();
+
+    if (!worker) {
+      this.buildMapVisual(map, prepared, computeMap(input));
+
+      return;
+    }
+
+    const id = ++this.mapJobId;
+    const key = this.createMapKey(map.mapGroup, map.mapNumber);
+
+    this.pendingMapJobs.set(id, { map, prepared, input });
+    this.pendingMapKeys.add(key);
+    worker.postMessage({ id, kind: 'map', input });
+  }
+
+  private getMapWorker(): Worker | null {
+    if (this.mapWorker !== undefined) {
+      return this.mapWorker;
+    }
+
+    try {
+      this.mapWorker =
+        new Worker(new URL('./MapWorker.ts', import.meta.url), { type: 'module' });
+
+      this.mapWorker.onmessage = (event) => this.onMapWorkerMessage(event.data);
+      this.mapWorker.onerror = (event) => {
+        console.warn('[mapas] worker falhou; montando na thread principal:', event.message);
+        this.failMapWorker();
+      };
+    } catch (error) {
+      console.warn('[mapas] sem worker; montando na thread principal:', error);
+      this.mapWorker = null;
+    }
+
+    return this.mapWorker;
+  }
+
+  // Worker quebrado: termina os pendentes aqui e segue sem ele.
+  private failMapWorker(): void {
+    this.mapWorker?.terminate();
+    this.mapWorker = null;
+
+    const jobs = [...this.pendingMapJobs.values()];
+
+    // Padding pedido ao worker: refeito aqui no proximo frame.
+    if (this.pendingPaddingJobs.size > 0) {
+      this.pendingPaddingJobs.clear();
+      this.paddingDirty = true;
+    }
+
+    this.pendingMapJobs.clear();
+    this.pendingMapKeys.clear();
+
+    for (const job of jobs) {
+      this.finishMapJob(job.map, job.prepared, computeMap(job.input));
+    }
+  }
+
+  private onMapWorkerMessage(
+    message: { id: number; result?: MapComputeResult; error?: string },
+  ): void {
+    const padding = this.pendingPaddingJobs.get(message.id);
+
+    if (padding) {
+      this.pendingPaddingJobs.delete(message.id);
+
+      if (message.result) {
+        padding(message.result as unknown as { meshes: PaddingMeshData[]; relief?: WorldRelief });
+      } else {
+        console.warn('[mapas] erro no padding do worker:', message.error);
+      }
+
+      return;
+    }
+
+    const job = this.pendingMapJobs.get(message.id);
+
+    if (!job) {
+      return;
+    }
+
+    this.pendingMapJobs.delete(message.id);
+    this.pendingMapKeys.delete(this.createMapKey(job.map.mapGroup, job.map.mapNumber));
+
+    let result = message.result;
+
+    if (!result) {
+      console.warn('[mapas] erro no worker; montando na thread principal:', message.error);
+      result = computeMap(job.input);
+    }
+
+    this.finishMapJob(job.map, job.prepared, result);
+  }
+
+  private finishMapJob(
+    map: MapDefinition,
+    prepared: PreparedMap,
+    result: MapComputeResult,
+  ): void {
+    if (this.mapVisuals.has(this.createMapKey(map.mapGroup, map.mapNumber))) {
+      return;
+    }
+
+    try {
+      this.buildMapVisual(map, prepared, result);
+    } catch (error) {
+      console.error('Failed to build map visual.', { key: this.createMapKey(map.mapGroup, map.mapNumber), error });
+    }
+  }
+
+  private mapWorker: Worker | null | undefined;
+
+  private mapJobId = 0;
+
+  private latestPaddingJob = 0;
+
+  private readonly pendingPaddingJobs =
+    new Map<number, (result: { meshes: PaddingMeshData[]; relief?: WorldRelief }) => void>();
+
+  private readonly pendingMapJobs =
+    new Map<number, { map: MapDefinition; prepared: PreparedMap; input: MapComputeInput }>();
+
+  private readonly pendingMapKeys =
+    new Set<string>();
+
   private processMapBuildQueue():
     void {
+    // No maximo 2 mapas no worker de cada vez: o mais perto chega antes.
+    if (this.pendingMapKeys.size >= 2) {
+      return;
+    }
+
     // Fora do overworld (tela inicial, menus, batalha) so o mapa atual e
     // montado: o resto espera o jogo mostrar o mapa (a tela inicial
     // montava o mundo do save inteiro por tras e ficava lenta).
@@ -2777,7 +2984,7 @@ export class PlayerRenderer {
     }
 
     try {
-      this.buildMapVisual(
+      this.startMapBuild(
         map,
       );
     } catch (error) {
@@ -3010,182 +3217,6 @@ export class PlayerRenderer {
   }
 
   /**
-   * Volume do mapa (arvores, predios, ledges, grama, interiores), ver
-   * VoxelFolding.buildMapVolume. Calculado ANTES das texturas: o chao
-   * debaixo do volume e trocado (GroundSubstitution).
-   */
-  private computeVolume(
-    map: MapDefinition,
-    blocks: readonly { metatileId: number; collision: number; elevation: number }[],
-    graphics: ReadonlyMap<number, Gen3MetatileGraphics | null>,
-  ): { volume: MapVolume; blockAt: (x: number, y: number) => VolumeBlock | undefined } {
-    const interior =
-      map.mapType === INDOOR_MAP_TYPE ||
-      map.mapType === SECRET_BASE_MAP_TYPE;
-
-    const foreground =
-      new Map<number, boolean>();
-
-    const hasForeground = (metatileId: number): boolean => {
-      const cached = foreground.get(metatileId);
-
-      if (cached !== undefined) {
-        return cached;
-      }
-
-      const pixels =
-        graphics.get(metatileId)?.foregroundPixels;
-
-      let found = false;
-
-      if (pixels) {
-        for (let alpha = 3; alpha < pixels.length; alpha += 4) {
-          if (pixels[alpha] > 127) {
-            found = true;
-            break;
-          }
-        }
-      }
-
-      foreground.set(metatileId, found);
-
-      return found;
-    };
-
-    // Metatiles do tileset primario: 640 no FRLG, 512 no RSE. Pelo motor
-    // (vale para hacks com header trocado), nao pelo codigo do ROM.
-    const primaryCount =
-      primaryTilesetSize(
-        this.stateAdapter.getFamily() ?? undefined,
-      );
-
-    // Camada de cima encostando na borda de baixo do tile: topo de objeto
-    // (copa, cumeeira, ponta do pinheiro) que continua no bloco de baixo.
-    const reachesBottom =
-      new Map<number, boolean>();
-
-    const topReachesBottom = (metatileId: number): boolean => {
-      const cached = reachesBottom.get(metatileId);
-
-      if (cached !== undefined) {
-        return cached;
-      }
-
-      const pixels =
-        graphics.get(metatileId)?.topPixels;
-
-      let found = false;
-
-      if (pixels) {
-        const lastRow =
-          (GBA_METATILE_PIXELS - 1) * GBA_METATILE_PIXELS * 4;
-
-        for (let alpha = lastRow + 3; alpha < pixels.length; alpha += 4) {
-          if (pixels[alpha] > 127) {
-            found = true;
-            break;
-          }
-        }
-      }
-
-      reachesBottom.set(metatileId, found);
-
-      return found;
-    };
-
-    // Flores: camada de cima com os tiles animados de flor do tileset
-    // geral (508-511 no RSE e no FRLG).
-    const isFlower = (metatileId: number): boolean =>
-      metatileId < primaryCount &&
-      (graphics.get(metatileId)?.topTileIds ?? []).some(
-        (tileId) => tileId >= FLOWER_FIRST_TILE && tileId <= FLOWER_LAST_TILE,
-      );
-
-    let warps: Array<{ x: number; y: number }> = [];
-
-    try {
-      warps =
-        this.mapCatalog.readWarps(this.romBytes, map.mapHeaderAddress);
-    } catch (error) {
-      console.warn('[voxel] warps ilegiveis; sem predios neste mapa:', error);
-    }
-
-    const blockAt = (x: number, y: number): VolumeBlock | undefined => {
-      const block = blocks[y * map.width + x];
-
-      if (!block) {
-        return undefined;
-      }
-
-      const metatile = graphics.get(block.metatileId);
-
-      return {
-        ...block,
-        behavior: metatile?.behavior ?? 0,
-        hasForeground: hasForeground(block.metatileId),
-        topReachesBottom: metatile ? topReachesBottom(block.metatileId) : undefined,
-        flower: isFlower(block.metatileId),
-        basePixels: metatile?.basePixels,
-        pixels: metatile?.pixels,
-        secondary: block.metatileId >= primaryCount,
-      };
-    };
-
-    const volume =
-      buildMapVolume(
-        map.width,
-        map.height,
-        blockAt,
-        warps,
-        interior ? 'interior' : 'outdoor',
-        VOXEL_MAX_WALL_ROWS,
-        new Set(this.readBorderMetatileIds(map)),
-        {
-          rockDoorsAsMountains: this.stateAdapter.getFamily() === 'FRLG',
-          underground: map.mapType === UNDERGROUND_MAP_TYPE,
-          noThinMasses: FLAT_TERRAIN,
-          mountainModels: FLAT_TERRAIN,
-        },
-      );
-
-    // A borda deste mapa sobe junto? Os metatiles da borda aparecem dentro
-    // do mapa e a mascara diz se eles ganharam volume.
-    if (!interior) {
-      const metatileIds =
-        new Uint16Array(map.width * map.height);
-
-      for (let index = 0; index < metatileIds.length; index++) {
-        metatileIds[index] = blocks[index]?.metatileId ?? 0;
-      }
-
-      const borderIds = this.readBorderMetatileIds(map);
-
-      // Terreno plano: so borda de arvores sobe (cartoes); borda de
-      // montanha fica no chao (a montanha do mapa e modelo proprio).
-      const leafyBorder =
-        borderIds.filter((id) => leafyArt(graphics.get(id)?.pixels)).length * 2 >= borderIds.length;
-
-      const raised =
-        (!FLAT_TERRAIN || leafyBorder) &&
-        isBorderRaised(
-          borderIds,
-          metatileIds,
-          volume.mask,
-        );
-
-      const raisedKey =
-        this.createMapKey(map.mapGroup, map.mapNumber);
-
-      if (this.paddingRaised.get(raisedKey) !== raised) {
-        this.paddingRaised.set(raisedKey, raised);
-        this.paddingDirty = true;
-      }
-    }
-
-    return { volume, blockAt };
-  }
-
-  /**
    * Malhas do volume, todas com a textura dos MODELOS:
    *   - estruturas 3D (predios, montanhas, paredes): desenhadas depois dos
    *     sprites e marcando o stencil onde ficam na frente - e la que o
@@ -3308,9 +3339,14 @@ export class PlayerRenderer {
     return mesh;
   }
 
-  private buildMapVisual(
+  /**
+   * Parte leve da montagem, na thread principal: le o mapa do ROM e troca
+   * as construcoes pelos modelos (THREE). O resto (MapCompute) vai para o
+   * worker.
+   */
+  private prepareMapBuild(
     map: MapDefinition,
-  ): void {
+  ): PreparedMap | null {
     type MapRenderData =
       NonNullable<
         ReturnType<
@@ -3363,17 +3399,8 @@ export class PlayerRenderer {
     if (
       !renderData
     ) {
-      return;
+      return null;
     }
-
-
-    const textureWidth =
-      map.width *
-      GBA_METATILE_PIXELS;
-
-    const textureHeight =
-      map.height *
-      GBA_METATILE_PIXELS;
 
     // Construcoes com modelo proprio (ginasio...): saem do chao antes da
     // dobra e voltam como modelo 3D (ver buildings/).
@@ -3399,58 +3426,120 @@ export class PlayerRenderer {
         graphics: substituted.graphics,
       };
 
+    return { renderData, substituted, data };
+  }
+
+  /** Entrada do MapCompute (so dados clonaveis). */
+  private mapComputeInput(
+    map: MapDefinition,
+    prepared: PreparedMap,
+  ): MapComputeInput {
+    const { data, substituted } = prepared;
+    const borderIds = this.readBorderMetatileIds(map);
+    const used = new Set<number>(borderIds);
+
+    for (const block of data.blocks) {
+      if (block) {
+        used.add(block.metatileId);
+      }
+    }
+
+    const graphics = new Map<number, MapComputeGraphics>();
+
+    for (const id of used) {
+      const art = data.graphics.get(id);
+
+      if (art) {
+        graphics.set(id, {
+          behavior: art.behavior,
+          pixels: art.pixels,
+          basePixels: art.basePixels,
+          foregroundPixels: art.foregroundPixels,
+          bottomPixels: art.bottomPixels,
+          topPixels: art.topPixels,
+          topTileIds: art.topTileIds,
+        });
+      }
+    }
+
+    let warps: Array<{ x: number; y: number }> = [];
+
+    try {
+      warps = this.mapCatalog
+        .readWarps(this.romBytes, map.mapHeaderAddress)
+        .map((warp: { x: number; y: number }) => ({ x: warp.x, y: warp.y }));
+    } catch (error) {
+      console.warn('[voxel] warps ilegiveis; sem predios neste mapa:', error);
+    }
+
+    return {
+      width: map.width,
+      height: map.height,
+      interior: map.mapType === INDOOR_MAP_TYPE || map.mapType === SECRET_BASE_MAP_TYPE,
+      underground: map.mapType === UNDERGROUND_MAP_TYPE,
+      rockDoorsAsMountains: this.stateAdapter.getFamily() === 'FRLG',
+      primaryCount: primaryTilesetSize(this.stateAdapter.getFamily() ?? undefined),
+      flat: FLAT_TERRAIN,
+      modelTerrain: MODEL_TERRAIN,
+      maxWallRows: VOXEL_MAX_WALL_ROWS,
+      flowerFirstTile: FLOWER_FIRST_TILE,
+      flowerLastTile: FLOWER_LAST_TILE,
+      warps,
+      borderIds,
+      blocks: data.blocks.map((block) =>
+        block
+          ? {
+              metatileId: block.metatileId,
+              collision: block.collision,
+              elevation: block.elevation,
+              solidModel: (block as { solidModel?: boolean }).solidModel,
+            }
+          : null,
+      ),
+      graphics,
+      footprint: [...(substituted.footprint ?? [])],
+    };
+  }
+
+  /** Parte final, na thread principal: texturas e malhas THREE. */
+  private buildMapVisual(
+    map: MapDefinition,
+    prepared: PreparedMap,
+    result: MapComputeResult,
+  ): void {
+    const { renderData, substituted, data } = prepared;
+
+    const textureWidth =
+      map.width *
+      GBA_METATILE_PIXELS;
+
+    const textureHeight =
+      map.height *
+      GBA_METATILE_PIXELS;
+
     const modelTargets: AnimatedTarget[] = [];
     const uprightMeshes: THREE.Mesh[] = [];
 
-    // Volume (ver VoxelFolding): o que cada bloco vira - estrutura 3D,
-    // objeto em pe, ledge, grama alta, flor ou chao. Calculado ANTES das
-    // texturas: chao e modelos sao compostos a partir dele.
-    const computed =
-      VOXEL_FOLDING
-        ? this.computeVolume(map, data.blocks, data.graphics)
-        : undefined;
+    // Volume (ver VoxelFolding / MapCompute), calculado no worker.
+    const volume: MapVolume | undefined =
+      VOXEL_FOLDING ? result.volume : undefined;
 
-    // Terreno plano: so arvores e cercas ficam em pe (cartoes recortados).
-    if (
-      computed &&
-      FLAT_TERRAIN &&
-      map.mapType !== INDOOR_MAP_TYPE &&
-      map.mapType !== SECRET_BASE_MAP_TYPE
-    ) {
-      computed.volume =
-        keepTreesAndFences(
-          computed.volume,
-          map.width,
-          map.height,
-          computed.blockAt,
-          map.mapType === UNDERGROUND_MAP_TYPE,
-          { structures: MODEL_TERRAIN },
-        );
+    if (volume && !(map.mapType === INDOOR_MAP_TYPE || map.mapType === SECRET_BASE_MAP_TYPE)) {
+      const raisedKey = this.createMapKey(map.mapGroup, map.mapNumber);
+
+      if (this.paddingRaised.get(raisedKey) !== result.borderRaised) {
+        this.paddingRaised.set(raisedKey, result.borderRaised);
+        this.paddingDirty = true;
+      }
     }
-
-    const volume =
-      computed?.volume;
-
-    const volumeBlockAt =
-      computed?.blockAt;
 
     // Tile de chao do mapa (o passavel mais comum longe do volume): vai no
     // chao do padding, debaixo das arvores de borda recortadas.
     let groundTile: Uint8ClampedArray | undefined;
 
-    if (volume) {
-      const cell =
-        findGroundCell(
-          map.width,
-          map.height,
-          volume.mask,
-          (x, y) => data.blocks[y * map.width + x],
-        );
-
-      if (cell) {
-        const id = data.blocks[cell.y * map.width + cell.x]?.metatileId;
-        groundTile = id === undefined ? undefined : data.graphics.get(id)?.basePixels;
-      }
+    if (volume && result.groundCell >= 0) {
+      const id = data.blocks[result.groundCell]?.metatileId;
+      groundTile = id === undefined ? undefined : data.graphics.get(id)?.basePixels;
     }
 
     this.buildBorderTexture(
@@ -3460,24 +3549,6 @@ export class PlayerRenderer {
       groundTile,
     );
 
-    const artAt = (x: number, y: number): CellArt | undefined => {
-      const block =
-        data.blocks[y * map.width + x];
-
-      const graphics =
-        block ? data.graphics.get(block.metatileId) : undefined;
-
-      return graphics
-        ? {
-            base: graphics.basePixels,
-            foreground: graphics.foregroundPixels,
-            bottom: graphics.bottomPixels,
-            top: graphics.topPixels,
-            merged: graphics.pixels,
-          }
-        : undefined;
-    };
-
     // Sem volume: tudo e chao (o desenho original, plano).
     const kinds =
       volume?.kinds ?? new Uint8Array(map.width * map.height);
@@ -3485,15 +3556,11 @@ export class PlayerRenderer {
     const sources =
       volume?.groundSources ?? new Int32Array(map.width * map.height).fill(-1);
 
-    const composed =
-      composeMapTextures(
-        map.width,
-        map.height,
-        kinds,
-        sources,
-        artAt,
-        FLAT_TERRAIN,
-      );
+    const composed = {
+      groundBase: result.groundBase,
+      groundOverlay: result.groundOverlay,
+      model: result.model,
+    };
 
     const layers =
       animationLayers(
@@ -3782,30 +3849,10 @@ export class PlayerRenderer {
         ? this.createMapTexture(composed.model, textureWidth, textureHeight)
         : undefined;
 
-    // Objetos em pe: os cortes das matas saem da textura dos modelos (onde
-    // cada copa comeca no desenho).
-    const stackShapes: StackShape[] = [];
+    // Objetos em pe (calculados no worker) e o desenho dos modelos.
+    const stackShapes: StackShape[] = result.stackShapes;
     const modelPixel = modelPixelAt(composed.model, map.width, map.height);
-
-    // Cercas leste-oeste: modelo 3D (abaixo), fora dos cartoes.
-    const propKinds =
-      volume?.fences
-        ? volume.kinds.map((kind, index) => (volume.fences?.[index] ? 0 : kind))
-        : volume?.kinds;
-
-    const propGeometry =
-      volume && propKinds
-        ? buildPropGeometry(
-            map.width,
-            map.height,
-            propKinds,
-            (x, y) => volumeBlockAt?.(x, y),
-            modelRowOpaque(composed.model, map.width, map.height),
-            modelPixel,
-            stackShapes,
-            FLAT_TERRAIN,
-          )
-        : undefined;
+    const propGeometry = volume ? result.propGeometry : undefined;
 
     if (volume) {
       this.buildBorderCards(
@@ -3839,57 +3886,21 @@ export class PlayerRenderer {
       animation = animation.slice(0, 2);
     }
 
-    // Blocos das construcoes (modelos proprios e predios dobrados): a
-    // montanha encosta neles sem descer.
-    const anchors = new Uint8Array(map.width * map.height);
-
-    if (volume) {
-      for (let index = 0; index < anchors.length; index++) {
-        anchors[index] = volume.buildingIds[index] > 0 ? 1 : 0;
-      }
-
-      for (const cell of substituted.footprint ?? []) {
-        anchors[cell] = 1;
-      }
-    }
-
-    // Montanhas: modelo 3D com o desenho do mapa de textura (as duas
-    // camadas), e cercas leste-oeste: modelo 3D.
+    // Montanhas: modelo 3D com o desenho do mapa de textura (calculado no
+    // worker); o padding continua o relevo.
     const mountainGeometry =
-      volume?.mountains
-        ? buildMountainGeometry(
-            map.width,
-            map.height,
-            (x, y) => volume.mountains?.[y * map.width + x] === 1,
-            (x, y) => anchors[y * map.width + x] === 1,
-          )
-        : undefined;
+      volume ? result.mountainGeometry : undefined;
 
-    // Montanhas do mapa e borda de montanha: o padding continua o relevo.
     {
       const key = this.createMapKey(map.mapGroup, map.mapNumber);
       const mountains = volume?.mountains;
-      let borderMountain = false;
 
       if (mountains) {
         this.mapMountains.set(key, mountains);
-
-        const borderSet = new Set(this.readBorderMetatileIds(map));
-        let occurrences = 0;
-        let inMountain = 0;
-
-        for (let index = 0; index < mountains.length; index++) {
-          if (borderSet.has(data.blocks[index]?.metatileId ?? -1)) {
-            occurrences++;
-            inMountain += mountains[index];
-          }
-        }
-
-        borderMountain = occurrences > 0 && inMountain * 2 >= occurrences;
       }
 
-      if ((this.paddingMountain.get(key) ?? false) !== borderMountain || mountains) {
-        this.paddingMountain.set(key, borderMountain);
+      if ((this.paddingMountain.get(key) ?? false) !== result.borderMountain || mountains) {
+        this.paddingMountain.set(key, result.borderMountain);
         this.paddingDirty = true;
       }
     }
