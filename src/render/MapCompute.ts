@@ -60,6 +60,9 @@ export interface MapComputeInput {
 
   // Blocos ocupados pelos modelos de construcao (ancoras do relevo).
   footprint: number[];
+
+  // Cercas norte-sul tiradas do chao (viram modelo de cerca).
+  fenceCells?: number[];
 }
 
 export interface MapComputeResult {
@@ -156,6 +159,7 @@ export function computeMap(input: MapComputeInput): MapComputeResult {
       flower: isFlower(block.metatileId),
       basePixels: metatile?.basePixels,
       pixels: metatile?.pixels,
+      topPixels: metatile?.topPixels,
       secondary: block.metatileId >= input.primaryCount,
     };
   };
@@ -197,6 +201,7 @@ export function computeMap(input: MapComputeInput): MapComputeResult {
   if (input.flat && !input.interior) {
     volume = keepTreesAndFences(volume, width, height, blockAt, input.underground, {
       structures: input.modelTerrain,
+      fenceCells: input.fenceCells,
     });
   }
 

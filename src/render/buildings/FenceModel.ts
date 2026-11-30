@@ -104,7 +104,12 @@ export function findNorthSouthFences(
         const luma = main[0] * 0.3 + main[1] * 0.59 + main[2] * 0.11;
         const blue = main[2] > main[0] + 30 && main[2] >= main[1];
 
-        band = luma >= 150 || blue ? band : null;
+        const saturation =
+          (Math.max(...main) - Math.min(...main)) / Math.max(1, Math.max(...main));
+
+        // Claro e sem cor (branco, cinza) ou azul; o amarelo das pontes e o
+        // corrimao da ponte, nao cerca.
+        band = (luma >= 150 && saturation < 0.3) || blue ? band : null;
       }
 
       bands.set(id, band);

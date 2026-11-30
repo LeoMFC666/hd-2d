@@ -1374,6 +1374,9 @@ export interface VolumeBlock {
   // Desenho completo (as duas camadas), para medir cores e repeticao.
   pixels?: Uint8ClampedArray;
 
+  // So a camada de cima do metatile.
+  topPixels?: Uint8ClampedArray;
+
   // Metatile do tileset SECUNDARIO (o da cidade). Na Gen 3 os predios de
   // cada cidade ficam nele; arvores, cercas e placas, no primario.
   secondary?: boolean;
@@ -6961,7 +6964,8 @@ export function keepTreesAndFences(
   // Caverna: fileira de pedras nao e cerca.
   underground = false,
   // structures: montanhas, predios dobrados e ledges continuam em 3D.
-  options: { structures?: boolean } = {},
+  // fenceCells: cercas norte-sul que ja sairam do chao (BuildingSubstitution).
+  options: { structures?: boolean; fenceCells?: readonly number[] } = {},
 ): MapVolume {
   const source = volume.kinds;
   const kinds = new Uint8Array(source.length);
@@ -6972,18 +6976,106 @@ export function keepTreesAndFences(
     y < height &&
     (source[y * width + x] === CELL_PROP || source[y * width + x] === CELL_PROP_TOP);
 
+  // Cores dos blocos de chao (andaveis, nao objeto) ate 2 casas do bloco.
+  const groundCache = new Map<number, Set<number>>();
+  const groundColorsNear = (x: number, y: number): Set<number> => {
+    const key = y * width + x;
+    let colors = groundCache.get(key);
+
+    if (colors) {
+      return colors;
+    }
+
+    const counts = new Map<number, number>();
+    let total = 0;
+
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        const nx = x + dx;
+        const ny = y + dy;
+
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height || source[ny * width + nx] !== CELL_GROUND) {
+          continue;
+        }
+
+        const block = blockAt(nx, ny);
+        const pixels = block?.pixels;
+
+        if (!pixels || block.collision !== 0) {
+          continue;
+        }
+
+        // Agua nao e chao aqui (o azul de um lago nao some do desenho).
+        let water = 0;
+
+        for (let offset = 0; offset < pixels.length; offset += 4) {
+          const r = pixels[offset];
+          const g = pixels[offset + 1];
+          const b = pixels[offset + 2];
+
+          if (b > r + 40 && b > g + 10) {
+            water++;
+          }
+        }
+
+        if (water * 4 >= pixels.length / 4) {
+          continue;
+        }
+
+        for (let offset = 0; offset < pixels.length; offset += 4) {
+          if (pixels[offset + 3] >= 128) {
+            const color = (pixels[offset] << 16) | (pixels[offset + 1] << 8) | pixels[offset + 2];
+
+            counts.set(color, (counts.get(color) ?? 0) + 1);
+            total++;
+          }
+        }
+      }
+    }
+
+    // So as cores de base do chao (as que cobrem boa parte dele), nao os
+    // detalhes (tufo, flor) que podem ter a cor de uma moita.
+    colors = new Set([...counts].filter(([, count]) => count >= total * 0.08).map(([color]) => color));
+    groundCache.set(key, colors);
+
+    return colors;
+  };
+
   const leafy = (x: number, y: number): boolean => {
-    const pixels = blockAt(x, y)?.pixels;
+    const block = blockAt(x, y);
+    const pixels = block?.pixels;
 
     if (!pixels) {
       return false;
     }
 
+    // So a camada de cima quando ela existe: a grama do fundo de uma cerca
+    // (Fuchsia) fazia a cerca passar por arvore.
+    const top = block?.topPixels;
+    let foreground = 0;
+
+    if (top) {
+      for (let offset = 3; offset < top.length; offset += 4) {
+        foreground += top[offset] >= 128 ? 1 : 0;
+      }
+    }
+
+    const topOnly = top !== undefined && foreground >= 12;
+    const ground = (globalThis as { __noGroundLeaf?: boolean }).__noGroundLeaf ? new Set<number>() : groundColorsNear(x, y);
     let leaf = 0;
     let total = 0;
 
     for (let offset = 0; offset < pixels.length; offset += 4) {
       if (pixels[offset + 3] < 128) {
+        continue;
+      }
+
+      // Grama do chao em volta (no fundo do bloco) nao e folha.
+      if (ground.has((pixels[offset] << 16) | (pixels[offset + 1] << 8) | pixels[offset + 2])) {
+        continue;
+      }
+
+      if (topOnly && top[offset + 3] < 128) {
         continue;
       }
 
@@ -7069,6 +7161,46 @@ export function keepTreesAndFences(
     return count;
   };
 
+  // Cores do desenho (sem a grama do chao em volta) de um bloco.
+  const artColors = (x: number, y: number): Map<number, number> => {
+    const pixels = blockAt(x, y)?.pixels;
+    const ground = groundColorsNear(x, y);
+    const counts = new Map<number, number>();
+
+    if (!pixels) {
+      return counts;
+    }
+
+    for (let offset = 0; offset < pixels.length; offset += 4) {
+      if (pixels[offset + 3] < 128) {
+        continue;
+      }
+
+      const color = (pixels[offset] << 16) | (pixels[offset + 1] << 8) | pixels[offset + 2];
+
+      if (!ground.has(color)) {
+        counts.set(color, (counts.get(color) ?? 0) + 1);
+      }
+    }
+
+    return counts;
+  };
+  // A ponta tem o desenho da cerca: metade dos pixels nas cores dela.
+  const sharesArt = (x: number, y: number, fx: number, fy: number): boolean => {
+    const own = artColors(x, y);
+    const fence = artColors(fx, fy);
+    let total = 0;
+    let shared = 0;
+
+    for (const [color, count] of own) {
+      total += count;
+      shared += fence.has(color) ? count : 0;
+    }
+
+    // Um objeto de verdade (nao so a beirada marrom de um lago).
+    return total >= 40 && shared * 2 >= total;
+  };
+
   const keep = new Uint8Array(source.length);
   const fences = new Uint8Array(source.length);
 
@@ -7094,6 +7226,12 @@ export function keepTreesAndFences(
           sameRun(x, base, 1, 0) >= 3 ||
           sameRun(x, base, 0, 1) >= 3);
 
+      // Topo que nao tem o desenho da cerca (beira de lago com camada de
+      // cima em cima de uma cerca de troncos): chao.
+      if (fence && base !== y && !sharesArt(x, y, x, base)) {
+        continue;
+      }
+
       if (tree || fence) {
         keep[y * width + x] = 1;
       }
@@ -7108,6 +7246,56 @@ export function keepTreesAndFences(
 
         debugFences.set(id, (debugFences.get(id) ?? 0) + 1);
       }
+    }
+  }
+
+  const seeded = new Set(underground ? [] : (options.fenceCells ?? []));
+
+  for (const index of seeded) {
+    fences[index] = 1;
+  }
+
+  // Pontas e cantos (um mourao so, o canto que vira a cerca): objeto
+  // colado numa cerca tambem e cerca.
+  for (let pass = 0; pass < 2; pass++) {
+    const extra: number[] = [];
+
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const index = y * width + x;
+
+        if (fences[index] === 1 || !isProp(x, y) || leafy(x, y) || underground || rockOrWater(x, y)) {
+          continue;
+        }
+
+        const touches = [
+          [1, 0],
+          [-1, 0],
+          [0, 1],
+          [0, -1],
+        ].some(([dx, dy]) => {
+          const nx = x + dx;
+          const ny = y + dy;
+
+          return (
+            nx >= 0 &&
+            ny >= 0 &&
+            nx < width &&
+            ny < height &&
+            fences[ny * width + nx] === 1 &&
+            (seeded.has(ny * width + nx) || sharesArt(x, y, nx, ny))
+          );
+        });
+
+        if (touches) {
+          extra.push(index);
+        }
+      }
+    }
+
+    for (const index of extra) {
+      fences[index] = 1;
+      keep[index] = 1;
     }
   }
 

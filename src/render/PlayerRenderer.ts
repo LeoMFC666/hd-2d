@@ -213,14 +213,17 @@ import {
   type MapComputeResult,
 } from './MapCompute';
 import {
-  buildExtrudedEastWest,
-  buildExtrudedNorthSouth,
   fenceSprite,
   spriteColors,
-  spriteSlice,
-  syntheticUnit,
   type FenceSprite,
-} from './buildings/ExtrudedFence';
+} from './buildings/FenceSprite';
+import {
+  buildFenceEastWest,
+  buildFenceNorthSouth,
+  defaultFenceStyle,
+  fenceStyle,
+  styleSlice,
+} from './buildings/Fence3D';
 
 import {
   animationLayers,
@@ -3423,8 +3426,9 @@ export class PlayerRenderer {
           interior:
             map.mapType === INDOOR_MAP_TYPE ||
             map.mapType === SECRET_BASE_MAP_TYPE,
-          // Cercas norte-sul: tambem pelo sprite (buildFenceModels).
-          fences: false,
+          // Cercas norte-sul: saem do chao e viram modelo (buildFenceModels).
+          // Caverna: pedra/gelo em coluna nao e cerca.
+          fences: map.mapType === UNDERGROUND_MAP_TYPE ? false : 'cells',
         },
       );
 
@@ -3507,6 +3511,7 @@ export class PlayerRenderer {
       ),
       graphics,
       footprint: [...(substituted.footprint ?? [])],
+      fenceCells: substituted.fenceCells ?? [],
     };
   }
 
@@ -3914,7 +3919,7 @@ export class PlayerRenderer {
       }
     }
 
-    // Cercas: o proprio sprite extrudado em 3D (ver ExtrudedFence).
+    // Cercas: modelos 3D (mouroes e travessas) no estilo do desenho (ver Fence3D).
     const fenceModels: THREE.Group[] =
       volume?.fences
         ? buildFenceModels(
@@ -3922,7 +3927,16 @@ export class PlayerRenderer {
             map.height,
             volume.fences,
             volume.kinds,
-            modelPixel,
+            fenceLayerArt(
+              map.width,
+              map.height,
+              modelPixel,
+              data.blocks,
+              data.graphics,
+              substituted.fenceCells,
+              renderData.blocks,
+              renderData.graphics,
+            ),
             modelPixelAt(composed.groundBase, map.width, map.height),
             volume.groundSources,
           )
@@ -4992,6 +5006,78 @@ function bakeSpriteBorderCard(
   return undefined;
 }
 
+/**
+ * Desenho das cercas so com a camada de cima do metatile: no GBA a cerca
+ * fica na camada de cima e o chao (grama, calcamento que aparece entre as
+ * grades de Saffron) na de baixo. Blocos sem camada de cima (cerca
+ * desenhada na de baixo) usam o desenho inteiro.
+ */
+function fenceLayerArt(
+  width: number,
+  height: number,
+  artAt: (px: number, py: number) => number,
+  blocks: ReadonlyArray<{ metatileId: number }>,
+  graphics: ReadonlyMap<number, { topPixels: Uint8ClampedArray } | null | undefined>,
+  // Cercas norte-sul tiradas do chao: o desenho vem do metatile original.
+  fenceCells: readonly number[] = [],
+  originalBlocks?: ReadonlyArray<{ metatileId: number } | undefined>,
+  originalGraphics?: ReadonlyMap<number, { topPixels: Uint8ClampedArray } | null | undefined>,
+): (px: number, py: number) => number {
+  const removed = new Set(fenceCells);
+  const topCounts = new Map<number, number>();
+  const topOf = (cell: number): Uint8ClampedArray | undefined => {
+    const id = blocks[cell]?.metatileId;
+    const top = id === undefined ? undefined : graphics.get(id)?.topPixels;
+
+    if (!top || id === undefined) {
+      return undefined;
+    }
+
+    let count = topCounts.get(id);
+
+    if (count === undefined) {
+      count = 0;
+
+      for (let i = 3; i < top.length; i += 4) {
+        count += top[i] !== 0 ? 1 : 0;
+      }
+
+      topCounts.set(id, count);
+    }
+
+    return count >= 12 ? top : undefined;
+  };
+
+  return (px, py) => {
+    const cx = Math.floor(px / 16);
+    const cy = Math.floor(py / 16);
+
+    if (cx < 0 || cy < 0 || cx >= width || cy >= height) {
+      return 0;
+    }
+
+    if (removed.has(cy * width + cx)) {
+      const id = originalBlocks?.[cy * width + cx]?.metatileId;
+      const original = id === undefined ? undefined : originalGraphics?.get(id)?.topPixels;
+      const offset = ((py % 16) * 16 + (px % 16)) * 4;
+
+      if (!original || original[offset + 3] === 0) {
+        return 0;
+      }
+
+      return ((original[offset] << 24) | (original[offset + 1] << 16) | (original[offset + 2] << 8) | 0xff) >>> 0;
+    }
+
+    const top = topOf(cy * width + cx);
+
+    if (top && top[((py % 16) * 16 + (px % 16)) * 4 + 3] === 0) {
+      return 0;
+    }
+
+    return artAt(px, py);
+  };
+}
+
 // Estilos de cerca leste-oeste dos mapas ja montados na sessao.
 const SESSION_FENCE_TEMPLATES: Array<{ sprite: FenceSprite; colors: Set<number>; cells: number }> = [];
 
@@ -5041,6 +5127,33 @@ function buildFenceModels(
 
     return colors;
   };
+  // Chao das casas logo acima e abaixo da fileira (o calcamento que
+  // aparece entre as grades de Saffron nao e cerca).
+  const besideColors = (x0: number, x1: number, y0: number, y1: number): Set<number> => {
+    const colors = groundColors(x0, x1, y0, y1);
+
+    for (const y of [y0 - 1, y1 + 1]) {
+      for (let x = x0; x <= x1; x++) {
+        if (y < 0 || y >= height || fences[y * width + x] === 1) {
+          continue;
+        }
+
+        for (let py = y * 16; py < y * 16 + 16; py++) {
+          for (let px = x * 16; px < x * 16 + 16; px++) {
+            const value = groundAt(px, py);
+
+            if (value !== 0) {
+              colors.add(value);
+            }
+          }
+        }
+      }
+    }
+
+    return colors;
+  };
+  const opaqueCount = (sprite: FenceSprite | undefined): number =>
+    sprite ? sprite.pixels.reduce((sum, value) => sum + (value !== 0 ? 1 : 0), 0) : 0;
   const isFence = (x: number, y: number): boolean =>
     x >= 0 && y >= 0 && x < width && y < height && fences[y * width + x] === 1;
   const horizontal = (x: number, y: number): boolean =>
@@ -5086,7 +5199,10 @@ function buildFenceModels(
         y0--;
       }
 
-      const sprite = fenceSprite(x0, x1, y0, y, artAt, groundColors(x0, x1, y0, y));
+      const plain = fenceSprite(x0, x1, y0, y, artAt, groundColors(x0, x1, y0, y));
+      const trimmed = fenceSprite(x0, x1, y0, y, artAt, besideColors(x0, x1, y0, y));
+      // O chao vizinho nao pode levar a cerca junto (cerca da cor do chao).
+      const sprite = opaqueCount(trimmed) >= opaqueCount(plain) * 0.5 ? trimmed : plain;
 
       if (!sprite) {
         continue;
@@ -5095,7 +5211,7 @@ function buildFenceModels(
       // Pe do desenho: a ultima linha com pixel.
       const baseRowPx = (y + 1) * 16 - trailingEmptyRows(x0, x1, y, artAt);
 
-      models.push(buildExtrudedEastWest(sprite, x0, baseRowPx));
+      models.push(buildFenceEastWest(fenceStyle(sprite), x0, baseRowPx));
       templates.push({ sprite, colors: spriteColors(sprite), cells: x1 - x0 + 1 });
 
       if (SESSION_FENCE_TEMPLATES.length < 200) {
@@ -5150,7 +5266,7 @@ function buildFenceModels(
       }
 
       if (best && bestScore >= 0.6) {
-        models.push(buildExtrudedNorthSouth(spriteSlice(best.sprite, best.cells >= 3 ? 16 : 0), x, y0, y - 1));
+        models.push(buildFenceNorthSouth(styleSlice(fenceStyle(best.sprite), best.cells >= 3 ? 16 : 0), x, y0, y - 1));
         continue;
       }
 
@@ -5173,16 +5289,14 @@ function buildFenceModels(
           const cell = fenceSprite(x, x, cy, cy, artAt, groundColors(x, x, cy, cy));
 
           if (cell) {
-            models.push(buildExtrudedEastWest(cell, x, (cy + 1) * 16 - trailingEmptyRows(x, x, cy, artAt)));
+            models.push(buildFenceEastWest(fenceStyle(cell), x, (cy + 1) * 16 - trailingEmptyRows(x, x, cy, artAt)));
           }
         }
 
         continue;
       }
 
-      const unit = syntheticUnit(column);
-
-      models.push(buildExtrudedNorthSouth(unit, x, y0, y - 1));
+      models.push(buildFenceNorthSouth(defaultFenceStyle(column), x, y0, y - 1));
     }
   }
 

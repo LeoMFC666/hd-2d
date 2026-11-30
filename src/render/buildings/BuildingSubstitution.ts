@@ -308,14 +308,18 @@ export function substituteBuildings<T extends Block>(
   blocks: readonly (T | undefined)[],
   graphics: ReadonlyMap<number, Gen3MetatileGraphics | null>,
   // Interior (casas, predios): sem cercas e objetos de rua.
-  // fences: false deixa as cercas desenhadas no chao (mapa plano).
-  options: { interior?: boolean; fences?: boolean } = {},
+  // fences: false deixa as cercas desenhadas no chao (mapa plano);
+  // 'cells' tira as cercas norte-sul do chao e so devolve os blocos delas
+  // (fenceCells), para o modelo 3D de cerca do renderer.
+  options: { interior?: boolean; fences?: boolean | 'cells' } = {},
 ): {
   blocks: (T | undefined)[];
   graphics: Map<number, Gen3MetatileGraphics | null>;
   buildings: PlacedBuilding[];
   // Blocos ocupados pelas construcoes com modelo (sem as cercas).
   footprint?: ReadonlySet<number>;
+  // Blocos das cercas norte-sul tiradas do chao (fences: 'cells').
+  fenceCells?: number[];
 } {
   const result = blocks.slice();
   const resultGraphics = new Map(graphics);
@@ -1140,6 +1144,7 @@ export function substituteBuildings<T extends Block>(
   }
 
   const footprint = new Set(taken);
+  const fenceCells: number[] = [];
 
   // Cercas norte-sul: cartao em pe ao longo da coluna (ver FenceModel).
   if (!options.interior && options.fences !== false) {
@@ -1156,15 +1161,62 @@ export function substituteBuildings<T extends Block>(
         const id = original ? groundOnly(original.metatileId) : undefined;
 
         taken.add(index);
+        fenceCells.push(index);
 
         if (original && id !== undefined) {
           result[index] = { ...original, metatileId: id, collision: 0, solidModel: true } as T;
         }
       }
 
-      buildings.push({ kind: 'fence-ns', x: run.x, y: run.y0, model: buildFenceRun(run, source) });
+      if (options.fences !== 'cells') {
+        buildings.push({ kind: 'fence-ns', x: run.x, y: run.y0, model: buildFenceRun(run, source) });
+        continue;
+      }
+
+      // Pontas da coluna (o mourao do canto, desenhado no chao): com o
+      // desenho nas cores do trilho, tambem saem do chao.
+      const railPalette = new Set<number>();
+
+      for (let p = 0; p < source.topPixels.length; p += 4) {
+        if (source.topPixels[p + 3] !== 0) {
+          railPalette.add((source.topPixels[p] << 16) | (source.topPixels[p + 1] << 8) | source.topPixels[p + 2]);
+        }
+      }
+
+      for (const y of [run.y0 - 1, run.y1 + 1]) {
+        const index = y * width + run.x;
+        const original = y >= 0 && y < height ? result[index] : undefined;
+        const top = original ? graphics.get(original.metatileId)?.topPixels : undefined;
+
+        if (!original || !top || taken.has(index)) {
+          continue;
+        }
+
+        let opaque = 0;
+        let shared = 0;
+
+        for (let p = 0; p < top.length; p += 4) {
+          if (top[p + 3] !== 0) {
+            opaque++;
+            shared += railPalette.has((top[p] << 16) | (top[p + 1] << 8) | top[p + 2]) ? 1 : 0;
+          }
+        }
+
+        if (opaque < 12 || shared * 2 < opaque) {
+          continue;
+        }
+
+        const id = groundOnly(original.metatileId);
+
+        taken.add(index);
+        fenceCells.push(index);
+
+        if (id !== undefined) {
+          result[index] = { ...original, metatileId: id, collision: 0, solidModel: true } as T;
+        }
+      }
     }
   }
 
-  return { blocks: result, graphics: resultGraphics, buildings, footprint };
+  return { blocks: result, graphics: resultGraphics, buildings, footprint, fenceCells };
 }
