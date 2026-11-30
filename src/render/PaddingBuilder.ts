@@ -1,3 +1,5 @@
+import { MOUNTAIN_STEPS, mountainHeights, mountainShade } from './MountainModel';
+
 /**
  * Padding do mundo: preenche o espaco vazio em volta dos mapas com o bloco
  * de borda de cada mapa, como o GBA faz fora dos limites do mapa.
@@ -51,6 +53,10 @@ export interface PaddingMapInput {
 
   // Borda de agua: fica na altura da agua do mapa (abaixo do chao).
   lowered?: boolean;
+
+  // Borda de montanha: o padding vira o mesmo relevo dos modelos de
+  // montanha (MountainModel), continuando as montanhas do mapa.
+  mountain?: boolean;
 
   // Altura da agua (negativa) usada quando lowered.
   waterLevel?: number;
@@ -107,6 +113,8 @@ export function buildPadding(
   maps: PaddingMapInput[],
   radius: number,
   raisedHeight: number,
+  // Bloco (x, z) do mapa `index` e montanha (modelo de relevo).
+  mapMountain: (index: number, x: number, z: number) => boolean = () => false,
 ): PaddingMeshData[] {
   if (maps.length === 0) {
     return [];
@@ -309,12 +317,69 @@ export function buildPadding(
     target.indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
   };
 
+  // Relevo das bordas de montanha: grade do mundo inteiro, com as
+  // montanhas dos mapas e o padding das bordas de montanha.
+  const anyMountain = maps.some((map) => map.mountain);
+  const mountainCell = (gx: number, gz: number): boolean => {
+    const cx = Math.min(gridWidth - 1, Math.max(0, gx));
+    const cz = Math.min(gridHeight - 1, Math.max(0, gz));
+    const cell = cz * gridWidth + cx;
+    const index = owner[cell];
+
+    if (index < 0) {
+      return false;
+    }
+
+    if (mapCells[cell] === 1) {
+      return mapMountain(index, originX + cx - maps[index].x, originZ + cz - maps[index].z);
+    }
+
+    return maps[index].mountain === true;
+  };
+  const heights = anyMountain ? mountainHeights(gridWidth, gridHeight, mountainCell) : undefined;
+  const columns = gridWidth * MOUNTAIN_STEPS + 1;
+
   for (let gz = 0; gz < gridHeight; gz++) {
     let gx = 0;
 
     while (gx < gridWidth) {
       const cell = gz * gridWidth + gx;
       const index = owner[cell];
+
+      if (heights && index >= 0 && mapCells[cell] === 0 && maps[index].mountain) {
+        // Celula de padding de montanha: pedacos do relevo, com o padrao
+        // da borda de textura.
+        const map = maps[index];
+        const target = builders[index];
+
+        target.cells++;
+
+        for (let sj = 0; sj < MOUNTAIN_STEPS; sj++) {
+          for (let si = 0; si < MOUNTAIN_STEPS; si++) {
+            const i = gx * MOUNTAIN_STEPS + si;
+            const j = gz * MOUNTAIN_STEPS + sj;
+            const base = target.positions.length / 3;
+
+            for (const [di, dj] of [[0, 1], [1, 1], [1, 0], [0, 0]]) {
+              const worldX = originX + (i + di) / MOUNTAIN_STEPS;
+              const worldZ = originZ + (j + dj) / MOUNTAIN_STEPS;
+              const shade = mountainShade(heights, gridWidth, gridHeight, i + di, j + dj);
+
+              target.positions.push(worldX, heights[(j + dj) * columns + i + di], worldZ);
+              target.uvs.push(
+                (worldX - map.x + 8) / map.borderWidth,
+                -(worldZ - map.z + 8) / map.borderHeight,
+              );
+              target.colors.push(shade, shade, shade);
+            }
+
+            target.indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+          }
+        }
+
+        gx++;
+        continue;
+      }
 
       if (index < 0 || mapCells[cell] === 1) {
         gx++;
@@ -323,7 +388,11 @@ export function buildPadding(
 
       let end = gx;
 
-      while (end + 1 < gridWidth && isPadding(end + 1, gz, index)) {
+      while (
+        end + 1 < gridWidth &&
+        isPadding(end + 1, gz, index) &&
+        !(heights && maps[index].mountain)
+      ) {
         end++;
       }
 

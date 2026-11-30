@@ -409,6 +409,8 @@ export class PlayerRenderer {
   // Ver updateCamera: so para depuracao e capturas.
   debugCameraOffset: { x: number; z: number } | null = null;
 
+  debugCameraZoom: number | null = null;
+
   private readonly container:
     HTMLElement;
 
@@ -488,6 +490,13 @@ export class PlayerRenderer {
   // Mapas cuja borda e agua: o padding fica na altura da agua.
   private readonly paddingLowered =
     new Map<string, boolean>();
+
+  // Borda de montanha (o padding vira relevo) e as montanhas de cada mapa.
+  private readonly paddingMountain =
+    new Map<string, boolean>();
+
+  private readonly mapMountains =
+    new Map<string, Uint8Array>();
 
   private readonly paddingRaised =
     new Map<string, boolean>();
@@ -1331,6 +1340,9 @@ export class PlayerRenderer {
         spreads: this.mapAcceptsPadding(map),
         raised: this.paddingRaised.get(key) ?? false,
         lowered: this.paddingLowered.get(key) ?? false,
+        mountain:
+          !(this.paddingLowered.get(key) ?? false) &&
+          (this.paddingMountain.get(key) ?? false),
         waterLevel: -WATER_DEPTH,
         cards:
           this.paddingRaised.get(key)
@@ -1344,6 +1356,12 @@ export class PlayerRenderer {
         inputs,
         MAP_PADDING_METATILES,
         VOXEL_MAX_WALL_ROWS,
+        (index, x, z) => {
+          const input = inputs[index];
+          const mountains = this.mapMountains.get(input.key);
+
+          return !!mountains && mountains[z * input.width + x] === 1;
+        },
       );
 
     for (
@@ -3723,6 +3741,35 @@ export class PlayerRenderer {
           )
         : undefined;
 
+    // Montanhas do mapa e borda de montanha: o padding continua o relevo.
+    {
+      const key = this.createMapKey(map.mapGroup, map.mapNumber);
+      const mountains = volume?.mountains;
+      let borderMountain = false;
+
+      if (mountains) {
+        this.mapMountains.set(key, mountains);
+
+        const borderSet = new Set(this.readBorderMetatileIds(map));
+        let occurrences = 0;
+        let inMountain = 0;
+
+        for (let index = 0; index < mountains.length; index++) {
+          if (borderSet.has(data.blocks[index]?.metatileId ?? -1)) {
+            occurrences++;
+            inMountain += mountains[index];
+          }
+        }
+
+        borderMountain = occurrences > 0 && inMountain * 2 >= occurrences;
+      }
+
+      if ((this.paddingMountain.get(key) ?? false) !== borderMountain || mountains) {
+        this.paddingMountain.set(key, borderMountain);
+        this.paddingDirty = true;
+      }
+    }
+
     const fenceModels: THREE.Group[] = [];
 
     if (volume?.fences) {
@@ -4264,11 +4311,16 @@ export class PlayerRenderer {
     const cameraTargetX =
       targetX;
 
+    // Zoom de depuracao (__gen3.scene.debugCameraZoom = 4): afasta a
+    // camera para ver varios mapas de uma vez.
+    const zoom =
+      this.debugCameraZoom ?? 1;
+
     const cameraTargetY =
-      10;
+      10 * zoom;
 
     const cameraTargetZ =
-      targetZ + 11;
+      targetZ + 11 * zoom;
 
     // A camera acompanha o jogador de forma rigida. Antes havia uma
     // interpolacao exponencial (fator 0.12 por frame) que fazia a camera

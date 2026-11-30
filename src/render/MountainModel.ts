@@ -24,36 +24,16 @@ const STEPS = 2;
 // Acima do chao: sem briga de profundidade na borda.
 const LIFT = 0.004;
 
-export function buildMountainGeometry(
+/**
+ * Alturas do relevo numa grade de (width*STEPS+1) x (height*STEPS+1)
+ * pontos: distancia de cada ponto ate o fora da montanha (chanfro),
+ * suavizada ate o planalto. cell(x, y): bloco de montanha (ou ancora).
+ */
+export function mountainHeights(
   width: number,
   height: number,
-  // Bloco de montanha.
-  isMountain: (x: number, y: number) => boolean,
-  // Bloco de construcao com modelo (torre, casa): a montanha encosta
-  // nela na altura cheia, sem descer - a parede do predio fecha o relevo.
-  isAnchor: (x: number, y: number) => boolean = () => false,
-): FoldGeometryData | undefined {
-  const cell = (x: number, y: number): boolean => {
-    // Fora do mapa: continua como a borda do mapa (a montanha segue no
-    // vizinho e a emenda fica na mesma altura).
-    const cx = Math.min(width - 1, Math.max(0, x));
-    const cy = Math.min(height - 1, Math.max(0, y));
-
-    return isMountain(cx, cy) || isAnchor(cx, cy);
-  };
-
-  let any = false;
-
-  for (let y = 0; y < height && !any; y++) {
-    for (let x = 0; x < width && !any; x++) {
-      any = isMountain(x, y);
-    }
-  }
-
-  if (!any) {
-    return undefined;
-  }
-
+  cell: (x: number, y: number) => boolean,
+): Float32Array {
   const columns = width * STEPS + 1;
   const rows = height * STEPS + 1;
   const vertexIndex = (i: number, j: number): number => j * columns + i;
@@ -129,6 +109,66 @@ export function buildMountainGeometry(
     heightAt[index] = eased * MOUNTAIN_HEIGHT + LIFT;
   }
 
+  return heightAt;
+}
+
+/** Brilho do ponto (i, j) da grade pela inclinacao do relevo. */
+export function mountainShade(heightAt: Float32Array, width: number, height: number, i: number, j: number): number {
+  const columns = width * STEPS + 1;
+  const rows = height * STEPS + 1;
+  const at = (a: number, b: number): number => heightAt[b * columns + a];
+  const left = at(Math.max(0, i - 1), j);
+  const right = at(Math.min(columns - 1, i + 1), j);
+  const up = at(i, Math.max(0, j - 1));
+  const down = at(i, Math.min(rows - 1, j + 1));
+  const nx = (left - right) * STEPS * 0.5;
+  const nz = (up - down) * STEPS * 0.5;
+  const length = Math.hypot(nx, 1, nz);
+
+  // Luz de cima, um pouco do sul e do oeste (como as faces da dobra).
+  return Math.max(
+    0.55,
+    Math.min(1, (0.78 + 0.18 * -nz - 0.22 * -nx) / length + 0.22 * (1 - 1 / length)),
+  );
+}
+
+export const MOUNTAIN_STEPS = STEPS;
+
+export function buildMountainGeometry(
+  width: number,
+  height: number,
+  // Bloco de montanha.
+  isMountain: (x: number, y: number) => boolean,
+  // Bloco de construcao com modelo (torre, casa): a montanha encosta
+  // nela na altura cheia, sem descer - a parede do predio fecha o relevo.
+  isAnchor: (x: number, y: number) => boolean = () => false,
+): FoldGeometryData | undefined {
+  const cell = (x: number, y: number): boolean => {
+    // Fora do mapa: continua como a borda do mapa (a montanha segue no
+    // vizinho e a emenda fica na mesma altura).
+    const cx = Math.min(width - 1, Math.max(0, x));
+    const cy = Math.min(height - 1, Math.max(0, y));
+
+    return isMountain(cx, cy) || isAnchor(cx, cy);
+  };
+
+  let any = false;
+
+  for (let y = 0; y < height && !any; y++) {
+    for (let x = 0; x < width && !any; x++) {
+      any = isMountain(x, y);
+    }
+  }
+
+  if (!any) {
+    return undefined;
+  }
+
+  const columns = width * STEPS + 1;
+  const rows = height * STEPS + 1;
+  const vertexIndex = (i: number, j: number): number => j * columns + i;
+  const heightAt = mountainHeights(width, height, cell);
+
   // So os vertices usados (dentro dos blocos de montanha).
   const used = new Int32Array(columns * rows).fill(-1);
   const positions: number[] = [];
@@ -147,19 +187,7 @@ export function buildMountainGeometry(
     const z = j / STEPS;
     const h = heightAt[index];
 
-    // Normal pela diferenca de altura dos vizinhos.
-    const left = heightAt[vertexIndex(Math.max(0, i - 1), j)];
-    const right = heightAt[vertexIndex(Math.min(columns - 1, i + 1), j)];
-    const up = heightAt[vertexIndex(i, Math.max(0, j - 1))];
-    const down = heightAt[vertexIndex(i, Math.min(rows - 1, j + 1))];
-    const nx = (left - right) * STEPS * 0.5;
-    const nz = (up - down) * STEPS * 0.5;
-    const length = Math.hypot(nx, 1, nz);
-    // Luz de cima, um pouco do sul e do oeste (como as faces da dobra).
-    const shade = Math.max(
-      0.55,
-      Math.min(1, (0.78 * 1 + 0.18 * -nz - 0.22 * -nx) / length + 0.22 * (1 - 1 / length)),
-    );
+    const shade = mountainShade(heightAt, width, height, i, j);
 
     used[index] = positions.length / 3;
     positions.push(x, h, z);
