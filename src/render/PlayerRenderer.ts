@@ -47,6 +47,9 @@ const VOXEL_FOLDING =
 const FLAT_TERRAIN =
   true;
 
+// Distancia (blocos) do jogador ate um mapa para ele ser montado.
+const MAP_LOAD_DISTANCE = 40;
+
 // Casas sem modelo proprio (dobradas) e ledges continuam em 3D.
 const MODEL_TERRAIN =
   true;
@@ -494,6 +497,10 @@ export class PlayerRenderer {
   // Mapas cuja borda e agua: o padding fica na altura da agua.
   private readonly paddingLowered =
     new Map<string, boolean>();
+
+  private lastPaddingBuild = 0;
+
+  private paddingSignature = '';
 
   // Borda de montanha (o padding vira relevo) e as montanhas de cada mapa.
   private readonly paddingMountain =
@@ -1252,13 +1259,10 @@ export class PlayerRenderer {
       );
     }
 
-    for (
-      const map of maps
-    ) {
-      this.queueMapBuild(
-        map,
-      );
-    }
+    // Os outros mapas entram na fila pela distancia do jogador
+    // (queueNearbyMaps, a cada poucos frames): montar o mundo inteiro de
+    // uma vez (dezenas de mapas) travava a tela inicial e a troca de rota.
+    this.queueNearbyMaps(state);
 
     this.syncMapVisualPositions(
       maps,
@@ -1268,10 +1272,29 @@ export class PlayerRenderer {
       maps,
     );
 
-    this.rebuildWorldBorder(
-      maps,
-      activeMap,
-    );
+    // Andar para outra rota do MESMO mundo nao muda o padding (os mesmos
+    // mapas nas mesmas posicoes): refazer ali custava centenas de ms a
+    // cada troca de rota.
+    const signature =
+      (activeMap && this.mapAcceptsPadding(activeMap) ? 'p|' : 'n|') +
+      maps
+        .map((entry) => {
+          const position = this.mapWorld.getWorldPosition(entry.mapGroup, entry.mapNumber);
+
+          return `${entry.mapGroup}:${entry.mapNumber}@${position?.x},${position?.y}`;
+        })
+        .join(';');
+
+    if (signature !== this.paddingSignature || this.paddingDirty) {
+      this.paddingSignature = signature;
+      this.paddingDirty = false;
+      this.lastPaddingBuild = performance.now();
+
+      this.rebuildWorldBorder(
+        maps,
+        activeMap,
+      );
+    }
 
     console.log(
       'Active World:',
@@ -2634,6 +2657,53 @@ export class PlayerRenderer {
     };
   }
 
+  /**
+   * Poe na fila os mapas do mundo a ate MAP_LOAD_DISTANCE blocos do
+   * jogador, os mais perto primeiro. Os de longe sao montados quando o
+   * jogador chega perto.
+   */
+  private queueNearbyMaps(
+    state: GameState,
+  ): void {
+    const origin =
+      this.mapWorld.getWorldPosition(
+        state.map.mapGroup,
+        state.map.mapNumber,
+      );
+
+    if (!origin) {
+      return;
+    }
+
+    const px = origin.x + state.player.x;
+    const pz = origin.y + state.player.y;
+    const candidates: Array<[number, MapDefinition]> = [];
+
+    for (const map of this.mapWorld.getPositionedMaps()) {
+      const position = this.mapWorld.getWorldPosition(map.mapGroup, map.mapNumber);
+
+      if (!position) {
+        continue;
+      }
+
+      const dx = Math.max(position.x - px, 0, px - (position.x + map.width));
+      const dz = Math.max(position.y - pz, 0, pz - (position.y + map.height));
+      const distance = Math.max(dx, dz);
+
+      if (distance <= MAP_LOAD_DISTANCE) {
+        candidates.push([distance, map]);
+      }
+    }
+
+    candidates.sort((a, b) => a[0] - b[0]);
+
+    for (const [, map] of candidates) {
+      this.queueMapBuild(map);
+    }
+  }
+
+  private nearbyCheckFrame = 0;
+
   private queueMapBuild(
     map: MapDefinition,
   ): void {
@@ -2670,6 +2740,17 @@ export class PlayerRenderer {
 
   private processMapBuildQueue():
     void {
+    // Fora do overworld (tela inicial, menus, batalha) so o mapa atual e
+    // montado: o resto espera o jogo mostrar o mapa (a tela inicial
+    // montava o mundo do save inteiro por tras e ficava lenta).
+    if (
+      this.activeMapKey &&
+      this.mapVisuals.has(this.activeMapKey) &&
+      !this.tileAnimator.isShowingMap()
+    ) {
+      return;
+    }
+
     const map =
       this.buildQueue.shift();
 
@@ -4528,10 +4609,23 @@ export class PlayerRenderer {
         );
       }
 
+      if (++this.nearbyCheckFrame % 20 === 0) {
+        this.queueNearbyMaps(state);
+      }
+
       this.processMapBuildQueue();
 
-      if (this.paddingDirty) {
+      // Padding: refeito quando a fila de mapas esvazia (ou a cada 2 s
+      // enquanto ela anda). Refazer a cada mapa montado (dezenas de vezes
+      // ao entrar no mundo) travava o jogo.
+      const now = performance.now();
+
+      if (
+        this.paddingDirty &&
+        (this.buildQueue.length === 0 || now - this.lastPaddingBuild > 2000)
+      ) {
         this.paddingDirty = false;
+        this.lastPaddingBuild = now;
 
         this.rebuildWorldBorder(
           this.mapWorld.getPositionedMaps(),

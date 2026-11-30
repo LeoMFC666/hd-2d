@@ -191,9 +191,48 @@ export function buildMountainGeometry(
     return used[index];
   };
 
+  // Bloco plano (todos os pontos na mesma altura), longe da borda do mapa
+  // (la a altura do mundo pode mudar depois, ver applyWorldRelief): um
+  // retangulo so, juntando os blocos planos seguidos da linha. O planalto
+  // e a maior parte da montanha; sem isso eram 8 triangulos por bloco.
+  const flatCell = (x: number, y: number): boolean => {
+    if (x < 2 || y < 2 || x >= width - 2 || y >= height - 2 || !isMountain(x, y)) {
+      return false;
+    }
+
+    const first = heightAt[vertexIndex(x * STEPS, y * STEPS)];
+
+    for (let sj = 0; sj <= STEPS; sj++) {
+      for (let si = 0; si <= STEPS; si++) {
+        if (Math.abs(heightAt[vertexIndex(x * STEPS + si, y * STEPS + sj)] - first) > 1e-4) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  };
+
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       if (!isMountain(x, y)) {
+        continue;
+      }
+
+      if (flatCell(x, y)) {
+        let end = x;
+
+        while (end + 1 < width && flatCell(end + 1, y)) {
+          end++;
+        }
+
+        const a = vertex(x * STEPS, y * STEPS);
+        const b = vertex((end + 1) * STEPS, y * STEPS);
+        const c = vertex((end + 1) * STEPS, (y + 1) * STEPS);
+        const d = vertex(x * STEPS, (y + 1) * STEPS);
+
+        indices.push(a, d, c, a, c, b);
+        x = end;
         continue;
       }
 

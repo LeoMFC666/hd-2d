@@ -368,6 +368,69 @@ export function buildPadding(
         // da borda de textura.
         const map = maps[index];
         const target = builders[index];
+        const flat = (fx: number): boolean => {
+          if (fx >= gridWidth) {
+            return false;
+          }
+
+          const flatCell = gz * gridWidth + fx;
+
+          if (owner[flatCell] !== index || mapCells[flatCell] !== 0) {
+            return false;
+          }
+
+          const first = heights[gz * MOUNTAIN_STEPS * columns + fx * MOUNTAIN_STEPS];
+
+          for (let sj = 0; sj <= MOUNTAIN_STEPS; sj++) {
+            for (let si = 0; si <= MOUNTAIN_STEPS; si++) {
+              if (
+                Math.abs(
+                  heights[(gz * MOUNTAIN_STEPS + sj) * columns + fx * MOUNTAIN_STEPS + si] - first,
+                ) > 1e-4
+              ) {
+                return false;
+              }
+            }
+          }
+
+          return true;
+        };
+
+        // Planalto: um retangulo para os blocos planos seguidos da linha.
+        if (flat(gx)) {
+          let end = gx;
+
+          while (flat(end + 1)) {
+            end++;
+          }
+
+          const level = heights[gz * MOUNTAIN_STEPS * columns + gx * MOUNTAIN_STEPS];
+          const left = originX + gx;
+          const right = originX + end + 1;
+          const north = originZ + gz;
+          const south = north + 1;
+          const uOf = (worldX: number): number => (worldX - map.x + 8) / map.borderWidth;
+          const vOf = (worldZ: number): number => -(worldZ - map.z + 8) / map.borderHeight;
+
+          target.cells += end - gx + 1;
+          quad(
+            target,
+            [
+              [left, level, south],
+              [right, level, south],
+              [right, level, north],
+              [left, level, north],
+            ],
+            [
+              [uOf(left), vOf(south)],
+              [uOf(right), vOf(south)],
+              [uOf(right), vOf(north)],
+              [uOf(left), vOf(north)],
+            ],
+          );
+          gx = end + 1;
+          continue;
+        }
 
         target.cells++;
 
