@@ -212,7 +212,15 @@ import {
   type MapComputeInput,
   type MapComputeResult,
 } from './MapCompute';
-import { buildEastWestFenceRun } from './buildings/FenceModel';
+import {
+  buildExtrudedEastWest,
+  buildExtrudedNorthSouth,
+  fenceSprite,
+  spriteColors,
+  spriteSlice,
+  syntheticUnit,
+  type FenceSprite,
+} from './buildings/ExtrudedFence';
 
 import {
   animationLayers,
@@ -3415,7 +3423,8 @@ export class PlayerRenderer {
           interior:
             map.mapType === INDOOR_MAP_TYPE ||
             map.mapType === SECRET_BASE_MAP_TYPE,
-          fences: true,
+          // Cercas norte-sul: tambem pelo sprite (buildFenceModels).
+          fences: false,
         },
       );
 
@@ -3905,32 +3914,19 @@ export class PlayerRenderer {
       }
     }
 
-    const fenceModels: THREE.Group[] = [];
-
-    if (volume?.fences) {
-      for (let y = 0; y < map.height; y++) {
-        let x = 0;
-
-        while (x < map.width) {
-          if (!volume.fences[y * map.width + x]) {
-            x++;
-            continue;
-          }
-
-          const x0 = x;
-
-          while (x < map.width && volume.fences[y * map.width + x]) {
-            x++;
-          }
-
-          const model = buildEastWestFenceRun(x0, x - 1, y, modelPixel);
-
-          if (model) {
-            fenceModels.push(model);
-          }
-        }
-      }
-    }
+    // Cercas: o proprio sprite extrudado em 3D (ver ExtrudedFence).
+    const fenceModels: THREE.Group[] =
+      volume?.fences
+        ? buildFenceModels(
+            map.width,
+            map.height,
+            volume.fences,
+            volume.kinds,
+            modelPixel,
+            modelPixelAt(composed.groundBase, map.width, map.height),
+            volume.groundSources,
+          )
+        : [];
 
     // Plano: o grupo so leva os modelos das construcoes.
     const voxelGroup =
@@ -4994,4 +4990,224 @@ function bakeSpriteBorderCard(
   }
 
   return undefined;
+}
+
+// Estilos de cerca leste-oeste dos mapas ja montados na sessao.
+const SESSION_FENCE_TEMPLATES: Array<{ sprite: FenceSprite; colors: Set<number>; cells: number }> = [];
+
+/**
+ * Modelos das cercas do mapa: fileiras leste-oeste (o desenho delas,
+ * extrudado) e colunas norte-sul (um trecho da fileira do mesmo estilo,
+ * girado; sem fileira parecida, uma grade nas cores da coluna).
+ */
+function buildFenceModels(
+  width: number,
+  height: number,
+  fences: Uint8Array,
+  kinds: Uint8Array,
+  artAt: (px: number, py: number) => number,
+  groundAt: (px: number, py: number) => number,
+  groundSources: Int32Array,
+): THREE.Group[] {
+  const PROP_TOP = 4;
+
+  // Cores do chao debaixo do trecho: as dos blocos de chao que o recorte
+  // usou no lugar de cada bloco da cerca.
+  const groundColors = (x0: number, x1: number, y0: number, y1: number): Set<number> => {
+    const colors = new Set<number>();
+
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const source = groundSources[y * width + x];
+
+        if (source < 0) {
+          continue;
+        }
+
+        const sx = source % width;
+        const sy = (source - sx) / width;
+
+        for (let py = sy * 16; py < sy * 16 + 16; py++) {
+          for (let px = sx * 16; px < sx * 16 + 16; px++) {
+            const value = groundAt(px, py);
+
+            if (value !== 0) {
+              colors.add(value);
+            }
+          }
+        }
+      }
+    }
+
+    return colors;
+  };
+  const isFence = (x: number, y: number): boolean =>
+    x >= 0 && y >= 0 && x < width && y < height && fences[y * width + x] === 1;
+  const horizontal = (x: number, y: number): boolean =>
+    isFence(x, y) && (isFence(x - 1, y) || isFence(x + 1, y));
+  const models: THREE.Group[] = [];
+  const templates: Array<{ sprite: FenceSprite; colors: Set<number>; cells: number }> = [];
+
+  // Fileiras leste-oeste, com as linhas de cima (topo do desenho) juntas.
+  for (let y = 0; y < height; y++) {
+    let x = 0;
+
+    while (x < width) {
+      if (!horizontal(x, y)) {
+        x++;
+        continue;
+      }
+
+      const x0 = x;
+
+      while (x < width && horizontal(x, y)) {
+        x++;
+      }
+
+      const x1 = x - 1;
+      const rowIsTop = (row: number): boolean => {
+        for (let cx = x0; cx <= x1; cx++) {
+          if (!isFence(cx, row) || kinds[row * width + cx] !== PROP_TOP) {
+            return false;
+          }
+        }
+
+        return true;
+      };
+
+      // Linha de topo com a fileira de baixo: entra junto com ela.
+      if (rowIsTop(y) && y + 1 < height && horizontal(x0, y + 1)) {
+        continue;
+      }
+
+      let y0 = y;
+
+      while (y0 > 0 && rowIsTop(y0 - 1)) {
+        y0--;
+      }
+
+      const sprite = fenceSprite(x0, x1, y0, y, artAt, groundColors(x0, x1, y0, y));
+
+      if (!sprite) {
+        continue;
+      }
+
+      // Pe do desenho: a ultima linha com pixel.
+      const baseRowPx = (y + 1) * 16 - trailingEmptyRows(x0, x1, y, artAt);
+
+      models.push(buildExtrudedEastWest(sprite, x0, baseRowPx));
+      templates.push({ sprite, colors: spriteColors(sprite), cells: x1 - x0 + 1 });
+
+      if (SESSION_FENCE_TEMPLATES.length < 200) {
+        SESSION_FENCE_TEMPLATES.push(templates[templates.length - 1]);
+      }
+    }
+  }
+
+  // Colunas norte-sul.
+  for (let x = 0; x < width; x++) {
+    let y = 0;
+
+    while (y < height) {
+      if (!isFence(x, y) || horizontal(x, y)) {
+        y++;
+        continue;
+      }
+
+      const y0 = y;
+
+      while (y < height && isFence(x, y) && !horizontal(x, y)) {
+        y++;
+      }
+
+      const column = fenceSprite(x, x, y0, y - 1, artAt, groundColors(x, x, y0, y - 1));
+
+      if (!column) {
+        continue;
+      }
+
+      const colors = spriteColors(column);
+      let best: (typeof templates)[number] | undefined;
+      let bestScore = 0;
+
+      // As do proprio mapa primeiro (empate fica com elas), depois as de
+      // outros mapas ja montados.
+      for (const template of [...templates, ...SESSION_FENCE_TEMPLATES]) {
+        let shared = 0;
+
+        for (const color of colors) {
+          if (template.colors.has(color)) {
+            shared++;
+          }
+        }
+
+        const score = colors.size > 0 ? shared / colors.size : 0;
+
+        if (score > bestScore) {
+          best = template;
+          bestScore = score;
+        }
+      }
+
+      if (best && bestScore >= 0.6) {
+        models.push(buildExtrudedNorthSouth(spriteSlice(best.sprite, best.cells >= 3 ? 16 : 0), x, y0, y - 1));
+        continue;
+      }
+
+      // Sem cerca leste-oeste parecida: objetos separados vistos de frente
+      // (mourao, pedra, poste) - cada bloco e o proprio desenho extrudado.
+      let left = 16;
+      let right = -1;
+
+      for (let row = 0; row < column.height; row++) {
+        for (let col = 0; col < column.width; col++) {
+          if (column.pixels[row * column.width + col] !== 0) {
+            left = Math.min(left, col);
+            right = Math.max(right, col);
+          }
+        }
+      }
+
+      if (right - left + 1 >= 8) {
+        for (let cy = y0; cy < y; cy++) {
+          const cell = fenceSprite(x, x, cy, cy, artAt, groundColors(x, x, cy, cy));
+
+          if (cell) {
+            models.push(buildExtrudedEastWest(cell, x, (cy + 1) * 16 - trailingEmptyRows(x, x, cy, artAt)));
+          }
+        }
+
+        continue;
+      }
+
+      const unit = syntheticUnit(column);
+
+      models.push(buildExtrudedNorthSouth(unit, x, y0, y - 1));
+    }
+  }
+
+  return models;
+}
+
+/** Linhas vazias no fim do desenho da fileira (abaixo do pe da cerca). */
+function trailingEmptyRows(
+  x0: number,
+  x1: number,
+  y: number,
+  artAt: (px: number, py: number) => number,
+): number {
+  for (let row = 15; row >= 0; row--) {
+    for (let px = x0 * 16; px < (x1 + 1) * 16; px++) {
+      const value = artAt(px, y * 16 + row);
+      const r = value >>> 24;
+      const g = (value >>> 16) & 255;
+      const b = (value >>> 8) & 255;
+
+      if (value !== 0 && !(g > r + 10 && g + 10 > b)) {
+        return 15 - row;
+      }
+    }
+  }
+
+  return 0;
 }

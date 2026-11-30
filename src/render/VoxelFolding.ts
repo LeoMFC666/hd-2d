@@ -5479,6 +5479,153 @@ export function buildMapVolume(
   // ---- o que cada bloco vira ----
   const mountains = new Uint8Array(width * height);
 
+  // Fileira (ou coluna) de 3+ blocos solidos com o mesmo metatile, de um
+  // bloco so de espessura: dos dois lados nada de pedra e pelo menos um
+  // lado andavel. E cerca, nao beirada de montanha.
+  const solidAt = (x: number, y: number): boolean =>
+    x >= 0 && y >= 0 && x < width && y < height && isVolumeCell(mask[y * width + x]);
+  const rockAt = (x: number, y: number): boolean =>
+    x >= 0 &&
+    y >= 0 &&
+    x < width &&
+    y < height &&
+    (masses[y * width + x] === 1 || rockyCells[y * width + x] === 1);
+  let fenceId = -1;
+  const sameAs = (x: number, y: number): boolean =>
+    x >= 0 && y >= 0 && x < width && y < height && blockAt(x, y)?.metatileId === fenceId;
+  const walkAt = (x: number, y: number): boolean => {
+    const block = x >= 0 && y >= 0 && x < width && y < height ? blockAt(x, y) : undefined;
+
+    return !!block && block.collision === 0;
+  };
+  const runOf = (x: number, y: number, dx: number, dy: number): number => {
+    let count = 1;
+
+    for (const sign of [-1, 1]) {
+      let step = 1;
+
+      while (solidAt(x + dx * step * sign, y + dy * step * sign) && sameAs(x + dx * step * sign, y + dy * step * sign)) {
+        count++;
+        step++;
+      }
+    }
+
+    return count;
+  };
+  // Desenho de cerca: pouca pedra (marrom/oliva) e pouca agua, e o chao
+  // do lado aparecendo atraves dela (entre mouroes e travessas).
+  const fenceArt = (x: number, y: number, sides: Array<[number, number]>): boolean => {
+    const pixels = blockAt(x, y)?.pixels;
+
+    if (!pixels) {
+      return false;
+    }
+
+    const ground = new Set<number>();
+
+    for (const [nx, ny] of sides) {
+      const neighbor = walkAt(nx, ny) ? blockAt(nx, ny)?.basePixels : undefined;
+
+      for (let offset = 0; neighbor && offset < neighbor.length; offset += 4) {
+        ground.add((neighbor[offset] << 16) | (neighbor[offset + 1] << 8) | neighbor[offset + 2]);
+      }
+    }
+
+    let rock = 0;
+    let water = 0;
+    let shared = 0;
+    let total = 0;
+
+    for (let offset = 0; offset < pixels.length; offset += 4) {
+      if (pixels[offset + 3] < 128) {
+        continue;
+      }
+
+      const r = pixels[offset] / 255;
+      const g = pixels[offset + 1] / 255;
+      const b = pixels[offset + 2] / 255;
+      const max = Math.max(r, g, b);
+      const min = Math.min(r, g, b);
+      const saturation = max > 0 ? (max - min) / max : 0;
+      let hue = 0;
+
+      if (max !== min) {
+        hue =
+          max === r
+            ? (60 * ((g - b) / (max - min)) + 360) % 360
+            : max === g
+              ? 60 * ((b - r) / (max - min)) + 120
+              : 60 * ((r - g) / (max - min)) + 240;
+      }
+
+      total++;
+
+      if (saturation >= 0.15 && (hue < 85 || hue >= 340)) {
+        rock++;
+      }
+
+      if (saturation >= 0.3 && hue >= 190 && hue < 260) {
+        water++;
+      }
+
+      if (ground.has((pixels[offset] << 16) | (pixels[offset + 1] << 8) | pixels[offset + 2])) {
+        shared++;
+      }
+    }
+
+    return (
+      total > 0 &&
+      rock * 10 < total * 6 &&
+      water * 100 < total * 45 &&
+      shared * 100 >= total * 15
+    );
+  };
+
+  const fenceCache = new Map<number, boolean>();
+  const fenceLike = (x: number, y: number): boolean => {
+    const key = y * width + x;
+    const cached = fenceCache.get(key);
+
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    fenceId = blockAt(x, y)?.metatileId ?? -2;
+
+    let found = false;
+
+    if (
+      style === 'outdoor' &&
+      !options.underground &&
+      masses[key] !== 1 &&
+      !leafyArt(blockAt(x, y)?.pixels)
+    ) {
+      if (runOf(x, y, 1, 0) >= 3) {
+        found =
+          !solidAt(x, y - 1) || !solidAt(x, y + 1)
+            ? !rockAt(x, y - 1) &&
+              !rockAt(x, y + 1) &&
+              (walkAt(x, y - 1) || walkAt(x, y + 1)) &&
+              fenceArt(x, y, [[x, y - 1], [x, y + 1]])
+            : false;
+      }
+
+      if (!found && runOf(x, y, 0, 1) >= 3) {
+        found =
+          !solidAt(x - 1, y) || !solidAt(x + 1, y)
+            ? !rockAt(x - 1, y) &&
+              !rockAt(x + 1, y) &&
+              (walkAt(x - 1, y) || walkAt(x + 1, y)) &&
+              fenceArt(x, y, [[x - 1, y], [x + 1, y]])
+            : false;
+      }
+    }
+
+    fenceCache.set(key, found);
+
+    return found;
+  };
+
   const kinds = new Uint8Array(width * height);
 
   for (let y = 0; y < height; y++) {
@@ -5507,6 +5654,13 @@ export function buildMapVolume(
         // Montanha: massa de pedra ou qualquer bloco solido com desenho de
         // pedra (beiradas finas, rochedos soltos, a encosta debaixo da
         // torre de Lavender) - tudo vira o modelo de relevo.
+        // Cerca (fileira fina de blocos iguais que nao encosta em pedra,
+        // como as grades azuis de Saffron): objeto, nao montanha.
+        if (options.mountainModels && buildingIds[index] === 0 && fenceLike(x, below)) {
+          kinds[index] = value === FOLD_OVERHANG ? CELL_PROP_TOP : CELL_PROP;
+          continue;
+        }
+
         if (
           options.mountainModels &&
           buildingIds[index] === 0 &&
