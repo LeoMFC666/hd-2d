@@ -68,6 +68,16 @@ export interface PaddingMapInput {
   cards?: BorderCardLayout;
 }
 
+// Alturas do relevo numa grade do mundo (MOUNTAIN_STEPS pontos por bloco),
+// a partir de (originX, originZ).
+export interface WorldRelief {
+  originX: number;
+  originZ: number;
+  gridWidth: number;
+  gridHeight: number;
+  heights: Float32Array;
+}
+
 export interface BorderCardLayout {
   // Linha de base das arvores no padrao da borda (pixels a partir do topo
   // da linha 0 do padrao), repetida a cada spanPx.
@@ -115,6 +125,9 @@ export function buildPadding(
   raisedHeight: number,
   // Bloco (x, z) do mapa `index` e montanha (modelo de relevo).
   mapMountain: (index: number, x: number, z: number) => boolean = () => false,
+  // Recebe a grade de alturas do relevo do mundo (para os modelos de
+  // montanha dos mapas usarem as mesmas alturas na emenda).
+  reliefOut?: { relief?: WorldRelief },
 ): PaddingMeshData[] {
   if (maps.length === 0) {
     return [];
@@ -338,6 +351,10 @@ export function buildPadding(
   };
   const heights = anyMountain ? mountainHeights(gridWidth, gridHeight, mountainCell) : undefined;
   const columns = gridWidth * MOUNTAIN_STEPS + 1;
+
+  if (reliefOut && heights) {
+    reliefOut.relief = { originX, originZ, gridWidth, gridHeight, heights };
+  }
 
   for (let gz = 0; gz < gridHeight; gz++) {
     let gx = 0;

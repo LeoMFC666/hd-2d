@@ -112,24 +112,18 @@ export function mountainHeights(
   return heightAt;
 }
 
-/** Brilho do ponto (i, j) da grade pela inclinacao do relevo. */
-export function mountainShade(heightAt: Float32Array, width: number, height: number, i: number, j: number): number {
-  const columns = width * STEPS + 1;
-  const rows = height * STEPS + 1;
-  const at = (a: number, b: number): number => heightAt[b * columns + a];
-  const left = at(Math.max(0, i - 1), j);
-  const right = at(Math.min(columns - 1, i + 1), j);
-  const up = at(i, Math.max(0, j - 1));
-  const down = at(i, Math.min(rows - 1, j + 1));
-  const nx = (left - right) * STEPS * 0.5;
-  const nz = (up - down) * STEPS * 0.5;
-  const length = Math.hypot(nx, 1, nz);
-
-  // Luz de cima, um pouco do sul e do oeste (como as faces da dobra).
-  return Math.max(
-    0.55,
-    Math.min(1, (0.78 + 0.18 * -nz - 0.22 * -nx) / length + 0.22 * (1 - 1 / length)),
-  );
+/**
+ * Brilho do ponto (i, j) da grade: luz plena, as cores do desenho
+ * original (sem escurecer as encostas).
+ */
+export function mountainShade(
+  _heightAt: Float32Array,
+  _width: number,
+  _height: number,
+  _i: number,
+  _j: number,
+): number {
+  return 1;
 }
 
 export const MOUNTAIN_STEPS = STEPS;

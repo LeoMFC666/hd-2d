@@ -208,7 +208,7 @@ import {
   WATER_DEPTH,
 } from './VoxelFolding';
 
-import { buildMountainGeometry } from './MountainModel';
+import { MOUNTAIN_STEPS, buildMountainGeometry } from './MountainModel';
 import { buildEastWestFenceRun } from './buildings/FenceModel';
 
 import {
@@ -238,6 +238,7 @@ import {
   findBorderCardShape,
   isBorderRaised,
   type BorderCardLayout,
+  type WorldRelief,
   type PaddingMapInput,
 } from './PaddingBuilder';
 
@@ -356,6 +357,9 @@ interface EntityMotion {
 interface MapVisual {
   baseMesh: THREE.Mesh;
   overlayMesh: THREE.Mesh;
+
+  // Modelos de montanha (base e camada de cima), coordenadas do mapa.
+  mountainMeshes?: THREE.Mesh[];
 
   // Ids de metatile por bloco, para a animacao de tiles montar suas
   // receitas. Uint16Array (2 bytes por bloco) em vez da lista de objetos.
@@ -1351,6 +1355,8 @@ export class PlayerRenderer {
       });
     }
 
+    const reliefOut: { relief?: WorldRelief } = {};
+
     const meshes =
       buildPadding(
         inputs,
@@ -1362,7 +1368,15 @@ export class PlayerRenderer {
 
           return !!mountains && mountains[z * input.width + x] === 1;
         },
+        reliefOut,
       );
+
+    // Modelos de montanha dos mapas com as alturas do relevo do mundo: na
+    // emenda com o padding e com o mapa vizinho, a mesma altura (sem
+    // fresta).
+    if (reliefOut.relief) {
+      this.applyWorldRelief(reliefOut.relief, inputs);
+    }
 
     for (
       const data of meshes
@@ -2795,6 +2809,35 @@ export class PlayerRenderer {
     }
   }
 
+  private applyWorldRelief(
+    relief: WorldRelief,
+    inputs: readonly { key: string; x: number; z: number }[],
+  ): void {
+    const columns = relief.gridWidth * MOUNTAIN_STEPS + 1;
+    const rows = relief.gridHeight * MOUNTAIN_STEPS + 1;
+
+    for (const input of inputs) {
+      const visual = this.mapVisuals.get(input.key);
+
+      for (const mesh of visual?.mountainMeshes ?? []) {
+        const attribute = mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+
+        for (let vertex = 0; vertex < attribute.count; vertex++) {
+          const i = Math.round((input.x + attribute.getX(vertex) - relief.originX) * MOUNTAIN_STEPS);
+          const j = Math.round((input.z + attribute.getZ(vertex) - relief.originZ) * MOUNTAIN_STEPS);
+
+          if (i >= 0 && j >= 0 && i < columns && j < rows) {
+            attribute.setY(vertex, relief.heights[j * columns + i]);
+          }
+        }
+
+        attribute.needsUpdate = true;
+        mesh.geometry.computeBoundingSphere();
+        mesh.geometry.computeBoundingBox();
+      }
+    }
+  }
+
   /**
    * Le os metatiles do bloco de borda do layout, direto do ROM.
    * Devolve lista vazia quando o layout nao tem borda utilizavel - nesse
@@ -3804,9 +3847,17 @@ export class PlayerRenderer {
         ? new THREE.Group()
         : undefined);
 
+    const mountainMeshes: THREE.Mesh[] = [];
+
     if (voxelGroup && mountainGeometry) {
       const base = this.createFoldMesh(mountainGeometry, baseTexture, ORDER_STRUCTURES, true);
       const overlay = this.createFoldMesh(mountainGeometry, overlayTexture, ORDER_STRUCTURES, true);
+
+      for (const mesh of [base, overlay]) {
+        if (mesh) {
+          mountainMeshes.push(mesh);
+        }
+      }
 
       if (base) {
         (base.material as THREE.MeshBasicMaterial).transparent = false;
@@ -3919,6 +3970,7 @@ export class PlayerRenderer {
         modelTexture,
         propMeshes:
           [...(voxel?.propMeshes ?? []), ...uprightMeshes],
+        mountainMeshes,
         animation,
         modelTargets,
         mapDataAddress:
