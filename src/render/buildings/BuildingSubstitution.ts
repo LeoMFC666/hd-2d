@@ -14,7 +14,8 @@ import {
   findFerryTerminals,
 } from './FerryTerminalModel';
 import { FOUNTAIN_HEIGHT, FOUNTAIN_WIDTH, buildFountainModel, findFountains } from './FountainModel';
-import { buildFenceRun, findNorthSouthFences } from './FenceModel';
+import { BARRIER_COLORS } from './FenceFamilies';
+import { buildFenceRun, findBarrierColumns, findNorthSouthFences } from './FenceModel';
 import { buildMarketProp, findMarketProps } from './MarketPropsModel';
 import { buildPen, findPens, penCells } from './PenModel';
 import { findLandmarks, landmarkExtraMetatiles as landmarkMetatiles } from './LandmarkModels';
@@ -1148,7 +1149,11 @@ export function substituteBuildings<T extends Block>(
 
   // Cercas norte-sul: cartao em pe ao longo da coluna (ver FenceModel).
   if (!options.interior && options.fences !== false) {
-    for (const run of findNorthSouthFences(width, height, result, resultGraphics, taken)) {
+    // No modo 'cells' entram tambem os corrimaos das pontes (Ponte Pepita):
+    // viram o modelo de corrimao (FenceKits).
+    for (const run of findNorthSouthFences(width, height, result, resultGraphics, taken, {
+      bridges: options.fences === 'cells',
+    })) {
       const source = graphics.get(run.metatileId);
 
       if (!source) {
@@ -1213,6 +1218,57 @@ export function substituteBuildings<T extends Block>(
 
         if (id !== undefined) {
           result[index] = { ...original, metatileId: id, collision: 0, solidModel: true } as T;
+        }
+      }
+    }
+
+    // Barreira vermelha da Ciclovia (desenhada na camada de baixo): sai do
+    // chao e vira o modelo da barreira. No lugar fica o chao de um vizinho
+    // da coluna (a cerca cinza ja tirada) ou do lado.
+    if (options.fences === 'cells') {
+      const plainGround = (index: number): boolean => {
+        const block = result[index];
+        const top = block ? resultGraphics.get(block.metatileId)?.topPixels : undefined;
+
+        if (!block || block.collision !== 0 || !top) {
+          return false;
+        }
+
+        for (let p = 3; p < top.length; p += 4) {
+          if (top[p] !== 0) {
+            return false;
+          }
+        }
+
+        return true;
+      };
+
+      for (const column of findBarrierColumns(width, height, result, resultGraphics, taken, BARRIER_COLORS)) {
+        const cells: number[] = [];
+
+        for (let y = column.y0; y <= column.y1; y++) {
+          cells.push(y * width + column.x);
+        }
+
+        const fill =
+          [(column.y0 - 1) * width + column.x, (column.y1 + 1) * width + column.x]
+            .filter((index) => index >= 0 && index < width * height && fenceCells.includes(index))
+            .map((index) => result[index])[0] ??
+          [column.x - 1, column.x + 1]
+            .filter((x) => x >= 0 && x < width)
+            .map((x) => Math.floor((column.y0 + column.y1) / 2) * width + x)
+            .filter(plainGround)
+            .map((index) => result[index])[0];
+
+        for (const index of cells) {
+          const original = result[index];
+
+          taken.add(index);
+          fenceCells.push(index);
+
+          if (original && fill) {
+            result[index] = { ...original, metatileId: fill.metatileId, collision: 0, solidModel: true } as T;
+          }
         }
       }
     }

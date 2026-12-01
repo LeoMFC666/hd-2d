@@ -214,16 +214,24 @@ import {
 } from './MapCompute';
 import {
   fenceSprite,
-  spriteColors,
   type FenceSprite,
 } from './buildings/FenceSprite';
 import {
-  buildFenceEastWest,
-  buildFenceNorthSouth,
-  defaultFenceStyle,
-  fenceStyle,
-  styleSlice,
-} from './buildings/Fence3D';
+  BARRIER_COLORS,
+  fenceFamilyOf,
+  type FenceFamily,
+} from './buildings/FenceFamilies';
+import {
+  analyzeFront,
+  buildBarrier,
+  buildBridgeRail,
+  buildEastWestFence,
+  buildNorthSouthFence,
+  columnBandCenter,
+  columnPostRows,
+  eastWestLineZ,
+  type FrontArt,
+} from './buildings/FenceKits';
 
 import {
   animationLayers,
@@ -441,6 +449,10 @@ export class PlayerRenderer {
   debugCameraOffset: { x: number; z: number } | null = null;
 
   debugCameraZoom: number | null = null;
+
+  // Giro de depuracao da camera em volta do alvo (radianos, pelo console:
+  // __gen3.scene.debugCameraYaw = 0.6): ver um modelo de lado.
+  debugCameraYaw: number | null = null;
 
   private readonly container:
     HTMLElement;
@@ -3389,8 +3401,9 @@ export class PlayerRenderer {
               map.primaryTilesetAddress,
               map.secondaryTilesetAddress,
               // + os metatiles das extensoes de construcoes (a parte alta
-              // da Torre Pokemon, desenhada na Rota 10).
-              [...borderMetatileIds, ...landmarkExtraMetatiles()],
+              // da Torre Pokemon, desenhada na Rota 10) e as cercas de
+              // referencia do tileset geral.
+              [...borderMetatileIds, ...landmarkExtraMetatiles(), ...fenceReferenceMetatiles()],
             );
       } catch (error) {
         console.warn(
@@ -3919,7 +3932,8 @@ export class PlayerRenderer {
       }
     }
 
-    // Cercas: modelos 3D (mouroes e travessas) no estilo do desenho (ver Fence3D).
+    // Cercas: um modelo 3D por familia de cerca, com a textura do desenho
+    // (ver FenceKits).
     const fenceModels: THREE.Group[] =
       volume?.fences
         ? buildFenceModels(
@@ -3939,6 +3953,7 @@ export class PlayerRenderer {
             ),
             modelPixelAt(composed.groundBase, map.width, map.height),
             volume.groundSources,
+            (id) => metatileTopSprite(renderData.graphics.get(id)),
           )
         : [];
 
@@ -3979,6 +3994,14 @@ export class PlayerRenderer {
 
       for (const mesh of (model.userData.upright ?? []) as THREE.Mesh[]) {
         uprightMeshes.push(mesh);
+
+        // A textura do desenho vai embora com o mapa (a de referencia, de
+        // outro mapa, so e enviada de novo se for usada).
+        const map = (mesh.material as THREE.MeshBasicMaterial).map;
+
+        if (map && voxelGroup) {
+          (voxelGroup.userData.textures ??= []).push(map);
+        }
       }
     }
 
@@ -4473,15 +4496,18 @@ export class PlayerRenderer {
     const cameraTargetY =
       10 * zoom;
 
+    const yaw =
+      this.debugCameraYaw ?? 0;
+
     const cameraTargetZ =
-      targetZ + 11 * zoom;
+      targetZ + 11 * zoom * Math.cos(yaw);
 
     // A camera acompanha o jogador de forma rigida. Antes havia uma
     // interpolacao exponencial (fator 0.12 por frame) que fazia a camera
     // "escorregar" atras do personagem a cada passo - o balanco que
     // aparecia sempre que o jogador se movia.
     this.camera.position.x =
-      cameraTargetX;
+      cameraTargetX + 11 * zoom * Math.sin(yaw);
 
     this.camera.position.y =
       cameraTargetY;
@@ -5021,9 +5047,25 @@ function fenceLayerArt(
   // Cercas norte-sul tiradas do chao: o desenho vem do metatile original.
   fenceCells: readonly number[] = [],
   originalBlocks?: ReadonlyArray<{ metatileId: number } | undefined>,
-  originalGraphics?: ReadonlyMap<number, { topPixels: Uint8ClampedArray } | null | undefined>,
+  originalGraphics?: ReadonlyMap<number, { topPixels: Uint8ClampedArray; pixels: Uint8ClampedArray } | null | undefined>,
 ): (px: number, py: number) => number {
   const removed = new Set(fenceCells);
+  const opaqueCounts = new Map<Uint8ClampedArray, number>();
+  const opaqueTop = (top: Uint8ClampedArray): number => {
+    let count = opaqueCounts.get(top);
+
+    if (count === undefined) {
+      count = 0;
+
+      for (let i = 3; i < top.length; i += 4) {
+        count += top[i] !== 0 ? 1 : 0;
+      }
+
+      opaqueCounts.set(top, count);
+    }
+
+    return count;
+  };
   const topCounts = new Map<number, number>();
   const topOf = (cell: number): Uint8ClampedArray | undefined => {
     const id = blocks[cell]?.metatileId;
@@ -5058,7 +5100,9 @@ function fenceLayerArt(
 
     if (removed.has(cy * width + cx)) {
       const id = originalBlocks?.[cy * width + cx]?.metatileId;
-      const original = id === undefined ? undefined : originalGraphics?.get(id)?.topPixels;
+      const graphicsOf = id === undefined ? undefined : originalGraphics?.get(id);
+      // Desenho na camada de cima; a barreira da Ciclovia, na de baixo.
+      const original = graphicsOf && opaqueTop(graphicsOf.topPixels) >= 12 ? graphicsOf.topPixels : graphicsOf?.pixels;
       const offset = ((py % 16) * 16 + (px % 16)) * 4;
 
       if (!original || original[offset + 3] === 0) {
@@ -5078,13 +5122,64 @@ function fenceLayerArt(
   };
 }
 
-// Estilos de cerca leste-oeste dos mapas ja montados na sessao.
-const SESSION_FENCE_TEMPLATES: Array<{ sprite: FenceSprite; colors: Set<number>; cells: number }> = [];
+// Cerca leste-oeste de cada familia ja vista na sessao: referencia para as
+// cercas norte-sul de um mapa sem cerca leste-oeste da mesma familia.
+const SESSION_FENCE_REFS = new Map<FenceFamily, FrontArt>();
+
+// Cerca leste-oeste do tileset geral de cada familia (metatile): a
+// referencia que sempre existe ao ar livre.
+const PRIMARY_FENCE_REFS: Partial<Record<FenceFamily, number>> = {
+  mourao: 0xe7,
+  tronco: 0xe6,
+};
+
+/** Metatiles que todo mapa precisa decodificar (referencias das cercas). */
+export function fenceReferenceMetatiles(): number[] {
+  return Object.values(PRIMARY_FENCE_REFS);
+}
+
+/** Camada de cima de um metatile como desenho de cerca (sem linhas vazias). */
+function metatileTopSprite(graphics: { topPixels: Uint8ClampedArray } | null | undefined): FenceSprite | undefined {
+  const top = graphics?.topPixels;
+
+  if (!top) {
+    return undefined;
+  }
+
+  return fenceSprite(0, 0, 0, 0, (px, py) => {
+    if (px < 0 || py < 0 || px >= 16 || py >= 16) {
+      return 0;
+    }
+
+    const offset = (py * 16 + px) * 4;
+
+    return top[offset + 3] === 0
+      ? 0
+      : ((top[offset] << 24) | (top[offset + 1] << 16) | (top[offset + 2] << 8) | 0xff) >>> 0;
+  });
+}
+
+function spriteFamily(sprite: FenceSprite): FenceFamily | undefined {
+  const colors: number[] = [];
+
+  for (const value of sprite.pixels) {
+    if (value !== 0) {
+      colors.push(value >>> 8);
+    }
+  }
+
+  return fenceFamilyOf(colors);
+}
 
 /**
- * Modelos das cercas do mapa: fileiras leste-oeste (o desenho delas,
- * extrudado) e colunas norte-sul (um trecho da fileira do mesmo estilo,
- * girado; sem fileira parecida, uma grade nas cores da coluna).
+ * Modelos das cercas do mapa (FenceKits), por familia:
+ *  - fileiras leste-oeste: o modelo com o proprio desenho;
+ *  - colunas norte-sul: mouroes onde o desenho de cima mostra e as pecas
+ *    da cerca leste-oeste da mesma familia (do mapa, da sessao ou do
+ *    tileset geral), com as travessas ate a fileira leste-oeste que elas
+ *    encontram em cima e embaixo;
+ *  - pedras (Indigo): uma por bloco, com o proprio desenho;
+ *  - corrimao de ponte: o modelo da ponte, com o desenho dela.
  */
 function buildFenceModels(
   width: number,
@@ -5094,6 +5189,8 @@ function buildFenceModels(
   artAt: (px: number, py: number) => number,
   groundAt: (px: number, py: number) => number,
   groundSources: Int32Array,
+  // Camada de cima de um metatile do mapa (as referencias do tileset geral).
+  metatileSprite: (metatileId: number) => FenceSprite | undefined,
 ): THREE.Group[] {
   const PROP_TOP = 4;
 
@@ -5159,7 +5256,45 @@ function buildFenceModels(
   const horizontal = (x: number, y: number): boolean =>
     isFence(x, y) && (isFence(x - 1, y) || isFence(x + 1, y));
   const models: THREE.Group[] = [];
-  const templates: Array<{ sprite: FenceSprite; colors: Set<number>; cells: number }> = [];
+  const refs = new Map<FenceFamily, FrontArt>();
+  // Centro (z) da fileira leste-oeste em cada bloco dela.
+  const lineZ = new Map<number, number>();
+  const referenceFor = (family: FenceFamily): FrontArt | undefined => {
+    const own = refs.get(family) ?? SESSION_FENCE_REFS.get(family);
+
+    if (own) {
+      return own;
+    }
+
+    const id = PRIMARY_FENCE_REFS[family];
+    const sprite = id === undefined ? undefined : metatileSprite(id);
+
+    if (sprite && spriteFamily(sprite) === family) {
+      const art = analyzeFront(sprite);
+
+      SESSION_FENCE_REFS.set(family, art);
+
+      return art;
+    }
+
+    return undefined;
+  };
+  // Uma pedra / um objeto por bloco, com o proprio desenho de frente.
+  const buildCells = (family: FenceFamily, x: number, y0: number, y1: number): void => {
+    for (let cy = y0; cy <= y1; cy++) {
+      const cell = fenceSprite(x, x, cy, cy, artAt, groundColors(x, x, cy, cy));
+
+      if (!cell) {
+        continue;
+      }
+
+      const art = analyzeFront(cell);
+
+      if (art.posts.length > 0) {
+        models.push(buildEastWestFence(family, art, x, cy + (art.sprite.top + art.bottom + 1) / 16));
+      }
+    }
+  };
 
   // Fileiras leste-oeste, com as linhas de cima (topo do desenho) juntas.
   for (let y = 0; y < height; y++) {
@@ -5203,24 +5338,96 @@ function buildFenceModels(
       const trimmed = fenceSprite(x0, x1, y0, y, artAt, besideColors(x0, x1, y0, y));
       // O chao vizinho nao pode levar a cerca junto (cerca da cor do chao).
       const sprite = opaqueCount(trimmed) >= opaqueCount(plain) * 0.5 ? trimmed : plain;
+      const family = sprite ? spriteFamily(sprite) : undefined;
 
-      if (!sprite) {
+      if (!sprite || !family) {
         continue;
       }
 
-      // Pe do desenho: a ultima linha com pixel.
-      const baseRowPx = (y + 1) * 16 - trailingEmptyRows(x0, x1, y, artAt);
+      if (family === 'pedra') {
+        for (let cx = x0; cx <= x1; cx++) {
+          buildCells(family, cx, y, y);
+        }
 
-      models.push(buildFenceEastWest(fenceStyle(sprite), x0, baseRowPx));
-      templates.push({ sprite, colors: spriteColors(sprite), cells: x1 - x0 + 1 });
+        continue;
+      }
 
-      if (SESSION_FENCE_TEMPLATES.length < 200) {
-        SESSION_FENCE_TEMPLATES.push(templates[templates.length - 1]);
+      const art = analyzeFront(sprite);
+
+      if (art.posts.length === 0 && art.rails.length === 0) {
+        continue;
+      }
+
+      const baseZ = y0 + (art.sprite.top + art.bottom + 1) / 16;
+
+      models.push(buildEastWestFence(family, art, x0, baseZ));
+
+      for (let cx = x0; cx <= x1; cx++) {
+        lineZ.set(y * width + cx, eastWestLineZ(art, baseZ));
+      }
+
+      // Referencia: a fileira com mais mouroes (a mais tipica; a primeira
+      // podia ser um canto, como em Saffron).
+      if (art.posts.length > (refs.get(family)?.posts.length ?? 0)) {
+        refs.set(family, art);
+      }
+
+      if (art.posts.length > (SESSION_FENCE_REFS.get(family)?.posts.length ?? 0)) {
+        SESSION_FENCE_REFS.set(family, art);
       }
     }
   }
 
-  // Colunas norte-sul.
+  // Colunas norte-sul, em trechos de uma familia so (na Ciclovia a cerca
+  // cinza e a barreira vermelha se revezam na mesma coluna).
+  const cellFamily = (x: number, y: number): FenceFamily | undefined => {
+    const cell = fenceSprite(x, x, y, y, artAt, groundColors(x, x, y, y));
+
+    return cell ? spriteFamily(cell) : undefined;
+  };
+  const buildColumn = (x: number, y0: number, y1: number): void => {
+    const column = fenceSprite(x, x, y0, y1, artAt, groundColors(x, x, y0, y1));
+    const family = column ? spriteFamily(column) : undefined;
+
+    if (!column || !family) {
+      return;
+    }
+
+    if (family === 'ponte') {
+      models.push(buildBridgeRail(column, x, y0));
+      return;
+    }
+
+    if (family === 'barreira') {
+      models.push(buildBarrier(column, x, y0, BARRIER_COLORS));
+      return;
+    }
+
+    const ref = family === 'pedra' ? undefined : referenceFor(family);
+
+    if (!ref || ref.posts.length === 0) {
+      buildCells(family, x, y0, y1);
+      return;
+    }
+
+    // Mouroes: o centro do que o desenho de cima mostra, 2 px para o sul
+    // (o desenho de cima e a tampa; o pe fica um pouco mais embaixo). A
+    // grade sem o pe visivel no desenho: um por bloco, como no jogo.
+    let posts = columnPostRows(column, family).map((row) => y0 + (column.top + row + 2) / 16);
+
+    if (posts.length === 0 && family === 'grade') {
+      posts = [...Array(y1 - y0 + 1).keys()].map((i) => y0 + i + 7.5 / 16);
+    }
+
+    const cx = x + columnBandCenter(column) / 16;
+    const first = posts[0] ?? y0 + column.top / 16;
+    const last = posts[posts.length - 1] ?? y0 + (column.top + column.height) / 16;
+    const zStart = lineZ.get((y0 - 1) * width + x) ?? first;
+    const zEnd = lineZ.get((y1 + 1) * width + x) ?? last;
+
+    models.push(buildNorthSouthFence(family, ref, cx, posts, zStart, zEnd));
+  };
+
   for (let x = 0; x < width; x++) {
     let y = 0;
 
@@ -5236,74 +5443,28 @@ function buildFenceModels(
         y++;
       }
 
-      const column = fenceSprite(x, x, y0, y - 1, artAt, groundColors(x, x, y0, y - 1));
+      // Trechos: um bloco sem familia clara fica com o trecho de cima.
+      let start = y0;
+      let current = cellFamily(x, y0);
 
-      if (!column) {
-        continue;
-      }
+      for (let cy = y0 + 1; cy < y; cy++) {
+        const family = cellFamily(x, cy);
 
-      const colors = spriteColors(column);
-      let best: (typeof templates)[number] | undefined;
-      let bestScore = 0;
-
-      // As do proprio mapa primeiro (empate fica com elas), depois as de
-      // outros mapas ja montados.
-      for (const template of [...templates, ...SESSION_FENCE_TEMPLATES]) {
-        let shared = 0;
-
-        for (const color of colors) {
-          if (template.colors.has(color)) {
-            shared++;
-          }
+        if (family && current && family !== current) {
+          buildColumn(x, start, cy - 1);
+          start = cy;
         }
 
-        const score = colors.size > 0 ? shared / colors.size : 0;
-
-        if (score > bestScore) {
-          best = template;
-          bestScore = score;
-        }
+        current = family ?? current;
       }
 
-      if (best && bestScore >= 0.6) {
-        models.push(buildFenceNorthSouth(styleSlice(fenceStyle(best.sprite), best.cells >= 3 ? 16 : 0), x, y0, y - 1));
-        continue;
-      }
-
-      // Sem cerca leste-oeste parecida: objetos separados vistos de frente
-      // (mourao, pedra, poste) - cada bloco e o proprio desenho extrudado.
-      let left = 16;
-      let right = -1;
-
-      for (let row = 0; row < column.height; row++) {
-        for (let col = 0; col < column.width; col++) {
-          if (column.pixels[row * column.width + col] !== 0) {
-            left = Math.min(left, col);
-            right = Math.max(right, col);
-          }
-        }
-      }
-
-      if (right - left + 1 >= 8) {
-        for (let cy = y0; cy < y; cy++) {
-          const cell = fenceSprite(x, x, cy, cy, artAt, groundColors(x, x, cy, cy));
-
-          if (cell) {
-            models.push(buildFenceEastWest(fenceStyle(cell), x, (cy + 1) * 16 - trailingEmptyRows(x, x, cy, artAt)));
-          }
-        }
-
-        continue;
-      }
-
-      models.push(buildFenceNorthSouth(defaultFenceStyle(column), x, y0, y - 1));
+      buildColumn(x, start, y - 1);
     }
   }
 
   return models;
 }
 
-/** Linhas vazias no fim do desenho da fileira (abaixo do pe da cerca). */
 function trailingEmptyRows(
   x0: number,
   x1: number,

@@ -1,7 +1,7 @@
 /**
  * Leitura do desenho de uma cerca no mapa (recorte sem o chao, cores),
- * usada pelo modelo 3D das cercas (Fence3D): o desenho so da a forma, as
- * cores e a altura; a geometria e montada la.
+ * usada pelos modelos 3D das cercas (FenceKits): o desenho da a forma,
+ * a altura e a textura de cada peca.
  */
 
 const PX = 16;
@@ -11,6 +11,9 @@ export interface FenceSprite {
   pixels: Uint32Array;
   width: number;
   height: number;
+  // Linha do mapa (px, a partir do topo do primeiro bloco do recorte) da
+  // linha 0 do desenho: o recorte tira as linhas vazias de cima.
+  top: number;
 }
 
 /** Recorta o desenho (sem as linhas vazias de cima e de baixo). */
@@ -63,6 +66,7 @@ export function fenceSprite(
     pixels: raw.slice(first * width, (last + 1) * width),
     width,
     height,
+    top: first,
   };
 }
 

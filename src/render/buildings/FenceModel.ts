@@ -33,6 +33,9 @@ export interface FenceRun {
   // Ha canto (objeto) logo acima / logo abaixo da fileira?
   capTop: boolean;
   capBottom: boolean;
+  // Cerca (branca, cinza, azul, tileset geral) ou corrimao de ponte
+  // (trilho amarelo/marrom nos tilesets das cidades e rotas).
+  rail: 'fence' | 'bridge';
 }
 
 interface Block {
@@ -87,9 +90,12 @@ export function findNorthSouthFences(
   blocks: readonly (Block | undefined)[],
   graphics: ReadonlyMap<number, Gen3MetatileGraphics | null>,
   taken: ReadonlySet<number>,
+  // Inclui os corrimaos de ponte (rail: 'bridge').
+  options: { bridges?: boolean } = {},
 ): FenceRun[] {
   const runs: FenceRun[] = [];
   const bands = new Map<number, [number, number] | null>();
+  const bridgeIds = new Set<number>();
   const bandOf = (id: number): [number, number] | null => {
     if (!bands.has(id)) {
       const source = graphics.get(id);
@@ -109,7 +115,16 @@ export function findNorthSouthFences(
 
         // Claro e sem cor (branco, cinza) ou azul; o amarelo das pontes e o
         // corrimao da ponte, nao cerca.
-        band = (luma >= 150 && saturation < 0.3) || blue ? band : null;
+        if (!((luma >= 150 && saturation < 0.3) || blue)) {
+          // Trilho amarelo ou marrom claro: corrimao de ponte.
+          const warm = main[0] >= main[2] + 30 && main[1] >= main[2] + 10 && luma >= 120;
+
+          if (options.bridges && warm) {
+            bridgeIds.add(id);
+          } else {
+            band = null;
+          }
+        }
       }
 
       bands.set(id, band);
@@ -214,6 +229,7 @@ export function findNorthSouthFences(
           band,
           capTop: solid(x, y0 - 1),
           capBottom: solid(x, y),
+          rail: bridgeIds.has(block.metatileId) ? 'bridge' : 'fence',
         });
       }
     }
@@ -540,4 +556,102 @@ export function buildEastWestFenceRun(
   root.userData.upright = [mesh];
 
   return root;
+}
+
+/**
+ * Barreira vermelha da Ciclovia: desenhada na camada de BAIXO (o chao do
+ * bloco), numa faixa estreita (ate 9 px) com o vermelho da barreira, em
+ * colunas de 3+ blocos solidos. Ela nao passa por findNorthSouthFences
+ * (que le a camada de cima); fica deitada no chao se ninguem a tirar.
+ */
+export function findBarrierColumns(
+  width: number,
+  height: number,
+  blocks: readonly (Block | undefined)[],
+  graphics: ReadonlyMap<number, Gen3MetatileGraphics | null>,
+  taken: ReadonlySet<number>,
+  barrierColors: ReadonlySet<number>,
+): Array<{ x: number; y0: number; y1: number }> {
+  const cache = new Map<number, boolean>();
+  const barrierArt = (metatileId: number): boolean => {
+    let result = cache.get(metatileId);
+
+    if (result !== undefined) {
+      return result;
+    }
+
+    const source = graphics.get(metatileId);
+    result = false;
+
+    if (source) {
+      let top = 0;
+
+      for (let p = 3; p < source.topPixels.length; p += 4) {
+        top += source.topPixels[p] !== 0 ? 1 : 0;
+      }
+
+      let red = 0;
+      let rows = 0;
+      let x0 = PX;
+      let x1 = -1;
+
+      for (let y = 0; y < PX; y++) {
+        let any = false;
+
+        for (let x = 0; x < PX; x++) {
+          const p = (y * PX + x) * 4;
+          const r = source.pixels[p];
+          const g = source.pixels[p + 1];
+          const b = source.pixels[p + 2];
+
+          // Grama do chao fica de fora.
+          if (source.pixels[p + 3] === 0 || (g > r + 10 && g + 10 > b)) {
+            continue;
+          }
+
+          any = true;
+          x0 = Math.min(x0, x);
+          x1 = Math.max(x1, x);
+          red += barrierColors.has((r << 16) | (g << 8) | b) ? 1 : 0;
+        }
+
+        rows += any ? 1 : 0;
+      }
+
+      result = top < 12 && red >= 8 && rows >= 12 && x1 - x0 + 1 <= 9;
+    }
+
+    cache.set(metatileId, result);
+
+    return result;
+  };
+  const isBarrier = (x: number, y: number): boolean => {
+    const block = blocks[y * width + x];
+
+    return !!block && block.collision !== 0 && !taken.has(y * width + x) && barrierArt(block.metatileId);
+  };
+  const columns: Array<{ x: number; y0: number; y1: number }> = [];
+
+  for (let x = 0; x < width; x++) {
+    let y = 0;
+
+    while (y < height) {
+      if (!isBarrier(x, y)) {
+        y++;
+        continue;
+      }
+
+      const y0 = y;
+
+      while (y < height && isBarrier(x, y)) {
+        y++;
+      }
+
+      if (y - y0 >= 3) {
+        columns.push({ x, y0, y1: y - 1 });
+      }
+    }
+  }
+
+  return columns;
 }

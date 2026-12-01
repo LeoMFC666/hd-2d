@@ -26,6 +26,7 @@
  * em coordenadas LOCAIS do mapa (x de 0 a width, z de 0 a height).
  */
 
+import { fenceFamilyOf } from './buildings/FenceFamilies';
 import { chooseGroundSources } from './GroundSubstitution';
 import { KNOWN_STACKS } from './KnownStacks';
 import { KNOWN_TREES } from './KnownTrees';
@@ -7201,6 +7202,65 @@ export function keepTreesAndFences(
     return total >= 40 && shared * 2 >= total;
   };
 
+  // Desenho de cerca de verdade: as cores de uma das familias de cerca
+  // (FenceFamilies) e altura de cerca (5+ linhas). A camada de cima quando
+  // ela tem o desenho; senao o bloco inteiro sem as cores do chao. Fica
+  // de fora o que so se repete como cerca: bicicletas em fila, a beirada
+  // fina de barranco.
+  const fenceArtCache = new Map<number, boolean>();
+  const looksLikeFence = (x: number, y: number): boolean => {
+    const key = y * width + x;
+    let result = fenceArtCache.get(key);
+
+    if (result !== undefined) {
+      return result;
+    }
+
+    const block = blockAt(x, y);
+    const top = block?.topPixels;
+    let topCount = 0;
+
+    if (top) {
+      for (let offset = 3; offset < top.length; offset += 4) {
+        topCount += top[offset] >= 128 ? 1 : 0;
+      }
+    }
+
+    const pixels = topCount >= 12 ? top : block?.pixels;
+    const ground = topCount >= 12 ? undefined : groundColorsNear(x, y);
+    const colors: number[] = [];
+    let first = 16;
+    let last = -1;
+
+    if (pixels) {
+      for (let offset = 0; offset < pixels.length; offset += 4) {
+        if (pixels[offset + 3] < 128) {
+          continue;
+        }
+
+        const color = (pixels[offset] << 16) | (pixels[offset + 1] << 8) | pixels[offset + 2];
+        const r = pixels[offset];
+        const g = pixels[offset + 1];
+        const b = pixels[offset + 2];
+
+        if (ground?.has(color) || (g > r + 10 && g + 10 > b)) {
+          continue;
+        }
+
+        const row = (offset >> 2) >> 4;
+
+        colors.push(color);
+        first = Math.min(first, row);
+        last = Math.max(last, row);
+      }
+    }
+
+    result = last - first + 1 >= 5 && fenceFamilyOf(colors) !== undefined;
+    fenceArtCache.set(key, result);
+
+    return result;
+  };
+
   const keep = new Uint8Array(source.length);
   const fences = new Uint8Array(source.length);
 
@@ -7222,6 +7282,7 @@ export function keepTreesAndFences(
         !tree &&
         !underground &&
         !rockOrWater(x, base) &&
+        looksLikeFence(x, base) &&
         (FENCE_METATILES.has(blockAt(x, base)?.metatileId ?? -1) ||
           sameRun(x, base, 1, 0) >= 3 ||
           sameRun(x, base, 0, 1) >= 3);
@@ -7264,7 +7325,14 @@ export function keepTreesAndFences(
       for (let x = 0; x < width; x++) {
         const index = y * width + x;
 
-        if (fences[index] === 1 || !isProp(x, y) || leafy(x, y) || underground || rockOrWater(x, y)) {
+        if (
+          fences[index] === 1 ||
+          !isProp(x, y) ||
+          leafy(x, y) ||
+          underground ||
+          rockOrWater(x, y) ||
+          !looksLikeFence(x, y)
+        ) {
           continue;
         }
 
