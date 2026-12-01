@@ -5260,8 +5260,10 @@ function buildFenceModels(
     isFence(x, y) && (isFence(x - 1, y) || isFence(x + 1, y));
   const models: THREE.Group[] = [];
   const refs = new Map<FenceFamily, FrontArt>();
-  // Centro (z) da fileira leste-oeste em cada bloco dela.
+  // Centro (z) da fileira leste-oeste em cada bloco dela e o x (blocos)
+  // dos mouroes dela: onde uma coluna norte-sul se liga.
   const lineZ = new Map<number, number>();
+  const linePosts = new Map<number, number[]>();
   const referenceFor = (family: FenceFamily): FrontArt | undefined => {
     const own = refs.get(family) ?? SESSION_FENCE_REFS.get(family);
 
@@ -5365,8 +5367,11 @@ function buildFenceModels(
 
       models.push(buildEastWestFence(family, art, x0, baseZ));
 
+      const postXs = art.posts.map((post) => x0 + (post.c0 + post.c1 + 1) / 2 / 16);
+
       for (let cx = x0; cx <= x1; cx++) {
         lineZ.set(y * width + cx, eastWestLineZ(art, baseZ));
+        linePosts.set(y * width + cx, postXs);
       }
 
       // Referencia: a fileira com mais mouroes (a mais tipica; a primeira
@@ -5458,14 +5463,40 @@ function buildFenceModels(
       posts = [...Array(y1 - y0 + 1).keys()].map((i) => y0 + i + 7.5 / 16);
     }
 
-    const cx = x + columnBandCenter(column) / 16;
+    let cx = x + columnBandCenter(column) / 16;
     const first = posts[0] ?? y0 + column.top / 16;
     const last = posts[posts.length - 1] ?? y0 + (column.top + column.height) / 16;
-    // Ponta: a fileira leste-oeste que a coluna encontra ou, colado na
-    // coluna, o mourao da ponta desenhado no bloco de outra familia (o poste
-    // de luz da Ciclovia tem as pontas das cercas cinza nos blocos dele).
-    const zStart = lineZ.get((y0 - 1) * width + x) ?? (isFence(x, y0 - 1) && !horizontal(x, y0 - 1) ? y0 - 1 + 14 / 16 : first);
-    const zEnd = lineZ.get((y1 + 1) * width + x) ?? (isFence(x, y1 + 1) && !horizontal(x, y1 + 1) ? y1 + 1 + 6 / 16 : last);
+    // Ligacao com a fileira leste-oeste que a coluna encontra (como a cerca
+    // do Minecraft): a coluna entra no mourao da fileira mais perto (ate 6
+    // px de distancia, ela e puxada para ele) e, sem mourao ali, ganha um
+    // mourao no encontro; as travessas vao ate o centro dele.
+    const above = (y0 - 1) * width + x;
+    const below = (y1 + 1) * width + x;
+    const nearest = (index: number): number | undefined =>
+      linePosts.get(index)?.reduce<number | undefined>(
+        (best, postX) => (best === undefined || Math.abs(postX - cx) < Math.abs(best - cx) ? postX : best),
+        undefined,
+      );
+    const snap = [nearest(above), nearest(below)].find((postX) => postX !== undefined && Math.abs(postX - cx) <= 6 / 16);
+
+    if (snap !== undefined) {
+      cx = snap;
+    }
+
+    for (const index of [above, below]) {
+      const postX = nearest(index);
+      const z = lineZ.get(index);
+
+      if (z !== undefined && (postX === undefined || Math.abs(postX - cx) > 1 / 16)) {
+        posts.push(z);
+      }
+    }
+
+    // Ponta sem fileira: colado na coluna, o mourao da ponta desenhado no
+    // bloco de outra familia (o poste de luz da Ciclovia tem as pontas das
+    // cercas cinza nos blocos dele).
+    const zStart = lineZ.get(above) ?? (isFence(x, y0 - 1) && !horizontal(x, y0 - 1) ? y0 - 1 + 14 / 16 : first);
+    const zEnd = lineZ.get(below) ?? (isFence(x, y1 + 1) && !horizontal(x, y1 + 1) ? y1 + 1 + 6 / 16 : last);
 
     models.push(buildNorthSouthFence(family, ref, cx, posts, zStart, zEnd));
   };

@@ -67,6 +67,36 @@ export function fenceFamilyOf(colors: Iterable<number>): FenceFamily | undefined
   return best && bestHits >= 12 && bestHits * 10 >= own * 3 ? best : undefined;
 }
 
+/**
+ * Como fenceFamilyOf, mas sem cor de outra familia no desenho (uma placa
+ * ao lado da cerca tem o cinza do mourao e o vermelho das letras).
+ */
+export function fenceFamilyStrict(colors: readonly number[]): FenceFamily | undefined {
+  const family = fenceFamilyOf(colors);
+
+  if (!family) {
+    return undefined;
+  }
+
+  for (const [other, keys] of KEYS) {
+    if (other === family) {
+      continue;
+    }
+
+    let hits = 0;
+
+    for (const color of colors) {
+      hits += keys.has(color) ? 1 : 0;
+    }
+
+    if (hits >= 4) {
+      return undefined;
+    }
+  }
+
+  return family;
+}
+
 /** Cor RGB de um pixel RGBA empacotado (r << 24 | g << 16 | b << 8 | a). */
 export function packedRgb(value: number): number {
   return value >>> 8;

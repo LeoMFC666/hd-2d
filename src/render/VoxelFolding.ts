@@ -26,7 +26,7 @@
  * em coordenadas LOCAIS do mapa (x de 0 a width, z de 0 a height).
  */
 
-import { fenceFamilyOf } from './buildings/FenceFamilies';
+import { fenceFamilyOf, fenceFamilyStrict } from './buildings/FenceFamilies';
 import { chooseGroundSources } from './GroundSubstitution';
 import { KNOWN_STACKS } from './KnownStacks';
 import { KNOWN_TREES } from './KnownTrees';
@@ -5630,6 +5630,68 @@ export function buildMapVolume(
     return found;
   };
 
+  // Familia de cerca da camada de cima de um bloco (FenceFamilies).
+  const topFamilyCache = new Map<number, string | undefined>();
+  const topFamily = (x: number, y: number): string | undefined => {
+    const key = y * width + x;
+
+    if (topFamilyCache.has(key)) {
+      return topFamilyCache.get(key);
+    }
+
+    const top = blockAt(x, y)?.topPixels;
+    const colors: number[] = [];
+
+    for (let offset = 0; top && offset < top.length; offset += 4) {
+      if (top[offset + 3] >= 128) {
+        colors.push((top[offset] << 16) | (top[offset + 1] << 8) | top[offset + 2]);
+      }
+    }
+
+    const family = colors.length >= 12 ? fenceFamilyStrict(colors) : undefined;
+
+    topFamilyCache.set(key, family);
+
+    return family;
+  };
+  // Pecas de cerca que ficavam chao ou relevo (e apareciam deitadas, como
+  // desenho): sao objeto, para virar parte do modelo da cerca.
+  //  - pecas de cerca do tileset geral (mouroes, troncos, cantos, pontas);
+  //  - ponta ou canto da grade (Saffron, Celadon): a curva do corrimao que
+  //    desce no pe da ponta tem outro desenho, mas a mesma familia da
+  //    fileira ou coluna do lado (fenceLike).
+  const fenceEnd = (x: number, y: number): boolean => {
+    if (style !== 'outdoor' || options.underground || !solidAt(x, y)) {
+      return false;
+    }
+
+    const id = blockAt(x, y)?.metatileId;
+
+    if (id !== undefined && PRIMARY_FENCE_PIECES.has(id)) {
+      return true;
+    }
+
+    return (
+      topFamily(x, y) === 'grade' &&
+      [
+        [x - 1, y],
+        [x + 1, y],
+        [x, y - 1],
+        [x, y + 1],
+      ].some(
+        ([nx, ny]) =>
+          nx >= 0 &&
+          ny >= 0 &&
+          nx < width &&
+          ny < height &&
+          solidAt(nx, ny) &&
+          blockAt(nx, ny)?.metatileId !== id &&
+          topFamily(nx, ny) === 'grade' &&
+          fenceLike(nx, ny),
+      )
+    );
+  };
+
   const kinds = new Uint8Array(width * height);
 
   for (let y = 0; y < height; y++) {
@@ -5648,6 +5710,11 @@ export function buildMapVolume(
 
         while (below < height - 1 && mask[below * width + x] === FOLD_OVERHANG) {
           below++;
+        }
+
+        if (options.mountainModels && buildingIds[index] === 0 && fenceEnd(x, below)) {
+          kinds[index] = value === FOLD_OVERHANG ? CELL_PROP_TOP : CELL_PROP;
+          continue;
         }
 
         // Bloco com cara de chao (e o topo em cima dele): fica chao.
@@ -7420,3 +7487,11 @@ export function leafyArt(pixels: Uint8ClampedArray | undefined): boolean {
 
 // Cercas do tileset primario do FRLG (branca, madeira).
 const FENCE_METATILES = new Set([0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5]);
+
+// Todas as pecas de cerca do tileset geral (inventario das cercas do FRLG):
+// DF/E7 mouroes, E6 troncos, E8-EF cantos e pontas, F0-F9 e FC/FD trilhos
+// norte-sul e pontas, 135/136/1F0 mouroes em outro chao.
+const PRIMARY_FENCE_PIECES = new Set([
+  0xdf, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+  0xf9, 0xfc, 0xfd, 0x135, 0x136, 0x1f0,
+]);
