@@ -3498,6 +3498,14 @@ export class PlayerRenderer {
       console.warn('[voxel] warps ilegiveis; sem predios neste mapa:', error);
     }
 
+    let signs: Array<{ x: number; y: number }> = [];
+
+    try {
+      signs = this.mapCatalog.readSigns(this.romBytes, map.mapHeaderAddress);
+    } catch (error) {
+      console.warn('[voxel] placas ilegiveis:', error);
+    }
+
     return {
       width: map.width,
       height: map.height,
@@ -3511,6 +3519,7 @@ export class PlayerRenderer {
       flowerFirstTile: FLOWER_FIRST_TILE,
       flowerLastTile: FLOWER_LAST_TILE,
       warps,
+      signs,
       borderIds,
       blocks: data.blocks.map((block) =>
         block

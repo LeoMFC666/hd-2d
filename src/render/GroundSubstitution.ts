@@ -700,7 +700,29 @@ export function composeMapTextures(
       const source = sources[index];
 
       if (source >= 0) {
-        const colors = groundColors(source);
+        let colors = groundColors(source);
+
+        // Objeto que nao e arvore (placa, caixa de correio, cerca): o fundo
+        // do desenho e o chao de onde ele esta - a calcada ou a areia em
+        // volta -, que pode nao ser o chao escolhido para debaixo dele.
+        // As cores dos vizinhos de chao tambem sao fundo (o recorte so
+        // anda pelo fundo ligado a borda; o contorno do objeto o para).
+        if (kind === KIND_PROP && !isTreeArt(art.merged)) {
+          colors = new Set(colors);
+
+          for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            const nx = x + dx;
+            const ny = y + dy;
+
+            if (nx < 0 || ny < 0 || nx >= width || ny >= height || kinds[ny * width + nx] !== KIND_GROUND) {
+              continue;
+            }
+
+            for (const color of groundColors(ny * width + nx)) {
+              colors.add(color);
+            }
+          }
+        }
 
         // Arvores e cercas: a sombra no chao (tom de grama mais escuro,
         // que nao existe no tile de grama) tambem e fundo. Na grama alta
@@ -726,6 +748,21 @@ export function composeMapTextures(
         if (forestFloor) {
           writeForestFloor(groundBase, groundOverlay, width, height, x, y, art.merged, scratch);
         }
+
+        // Placa, caixa de correio e afins terminando neste bloco: a faixa
+        // cinza da linha de baixo e a sombra do objeto no chao. Sai do
+        // cartao e escurece o chao debaixo dele.
+        const below = y + 1 < height ? kinds[(y + 1) * width + x] : KIND_GROUND;
+
+        if (
+          kind === KIND_PROP &&
+          !forestFloor &&
+          !isTreeArt(art.merged) &&
+          below !== KIND_PROP &&
+          below !== KIND_STRUCTURE
+        ) {
+          cutObjectShadow(scratch, groundBase, width, height, x, y);
+        }
       }
 
       writeCell(model, width, height, x, y, scratch);
@@ -733,6 +770,98 @@ export function composeMapTextures(
   }
 
   return { groundBase, groundOverlay, model };
+}
+
+// Sombra de objeto: cinza neutro escuro na linha de baixo (o 7b7b84 das
+// placas do FRLG), ao menos esta fracao da linha.
+const OBJECT_SHADOW_ROW = 12;
+const OBJECT_SHADOW_MAX_SATURATION = 0.2;
+const OBJECT_SHADOW_MAX_SHARE = 0.3;
+const OBJECT_SHADOW_DARKEN = 0.7;
+
+/**
+ * Tira do cartao a sombra desenhada embaixo do objeto (cor cinza que ocupa
+ * a linha de baixo, ligada a borda) e escurece o chao nesses pixels.
+ */
+function cutObjectShadow(
+  card: Uint8ClampedArray,
+  groundBase: Uint8ClampedArray,
+  width: number,
+  height: number,
+  x: number,
+  y: number,
+): void {
+  const counts = new Map<number, number>();
+  const bottom = (TILE - 1) * TILE;
+
+  for (let px = 0; px < TILE; px++) {
+    const offset = (bottom + px) * 4;
+
+    if (card[offset + 3] >= 128) {
+      const key = (card[offset] << 16) | (card[offset + 1] << 8) | card[offset + 2];
+
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+  }
+
+  let shadow = -1;
+
+  for (const [key, count] of counts) {
+    const red = (key >> 16) & 255;
+    const green = (key >> 8) & 255;
+    const blue = key & 255;
+    const [, saturation] = hueOf(red, green, blue);
+    const luma = 0.299 * red + 0.587 * green + 0.114 * blue;
+
+    if (count >= OBJECT_SHADOW_ROW && saturation <= OBJECT_SHADOW_MAX_SATURATION && luma >= 60 && luma <= 170) {
+      shadow = key;
+    }
+  }
+
+  if (shadow < 0) {
+    return;
+  }
+
+  const trial = new Uint8ClampedArray(card);
+  let opaque = 0;
+
+  for (let offset = 3; offset < card.length; offset += 4) {
+    if (card[offset] >= 128) {
+      opaque++;
+    }
+  }
+
+  floodCutout(trial, (offset) =>
+    ((trial[offset] << 16) | (trial[offset + 1] << 8) | trial[offset + 2]) === shadow,
+  );
+
+  let cut = 0;
+
+  for (let offset = 3; offset < card.length; offset += 4) {
+    if (card[offset] >= 128 && trial[offset] < 128) {
+      cut++;
+    }
+  }
+
+  // Base larga do proprio objeto (pedestal cinza), nao sombra.
+  if (cut === 0 || cut > opaque * OBJECT_SHADOW_MAX_SHARE) {
+    return;
+  }
+
+  const ground = new Uint8ClampedArray(CELL_BYTES);
+
+  readCell(groundBase, width, height, x, y, ground);
+
+  for (let offset = 0; offset < card.length; offset += 4) {
+    if (card[offset + 3] >= 128 && trial[offset + 3] < 128) {
+      ground[offset] *= OBJECT_SHADOW_DARKEN;
+      ground[offset + 1] *= OBJECT_SHADOW_DARKEN;
+      ground[offset + 2] *= OBJECT_SHADOW_DARKEN;
+    }
+  }
+
+  writeCell(groundBase, width, height, x, y, ground);
+  card.set(trial);
 }
 
 // Matiz do chao das matas no desenho (verde-azulado entre as copas).

@@ -1604,6 +1604,11 @@ export interface MapVolume {
   // Blocos de cerca leste-oeste (keepTreesAndFences): modelo 3D, nao
   // cartao.
   fences?: Uint8Array;
+
+  // Objetos pequenos soltos: 1 = placa, caixa de correio, placa de
+  // ginasio (fica em pe e nunca vira cerca); 2 = desenho de cerca (fica em
+  // pe, mas a cerca do lado pode leva-lo).
+  objects?: Uint8Array;
 }
 
 function emptyFoldGeometry(): FoldGeometryData {
@@ -2453,6 +2458,9 @@ function unifyGroupGround(
   sources: Int32Array,
   isGround: (x: number, y: number) => boolean,
   metatileAt: (x: number, y: number) => number,
+  // Chao preferido (o da cidade, sem flor): so sem nenhum em volta vale o
+  // isGround.
+  preferred?: (x: number, y: number) => boolean,
 ): void {
   const visited = new Uint8Array(width * height);
 
@@ -2464,6 +2472,7 @@ function unifyGroupGround(
     const component: number[] = [];
     const stack = [start];
     const counts = new Map<number, { count: number; cell: number }>();
+    const preferredCounts = new Map<number, { count: number; cell: number }>();
     visited[start] = 1;
 
     while (stack.length > 0) {
@@ -2497,19 +2506,22 @@ function unifyGroupGround(
         }
 
         const id = metatileAt(nx, ny);
-        const entry = counts.get(id);
 
-        if (entry) {
-          entry.count++;
-        } else {
-          counts.set(id, { count: 1, cell: next });
+        for (const map of preferred?.(nx, ny) ? [counts, preferredCounts] : [counts]) {
+          const entry = map.get(id);
+
+          if (entry) {
+            entry.count++;
+          } else {
+            map.set(id, { count: 1, cell: next });
+          }
         }
       }
     }
 
     let best: { count: number; cell: number } | null = null;
 
-    for (const entry of counts.values()) {
+    for (const entry of (preferredCounts.size > 0 ? preferredCounts : counts).values()) {
       if (!best || entry.count > best.count) {
         best = entry;
       }
@@ -4922,6 +4934,8 @@ export function flattenThinFences(
   // de cima (Rock Tunnel, Mt. Moon). Em pe viravam estacas e postes
   // escuros; ficam no chao qualquer que seja a largura do desenho.
   anyWidth = false,
+  // Placas (MapVolume.objects = 1): ficam em pe mesmo numa coluna fina.
+  pinned?: Uint8Array,
 ): void {
   const isProp = (x: number, y: number): boolean =>
     x >= 0 &&
@@ -5185,7 +5199,9 @@ export function flattenThinFences(
       }
 
       for (let row = y0; row < y; row++) {
-        kinds[row * width + x] = 0;
+        if (pinned?.[row * width + x] !== 1) {
+          kinds[row * width + x] = 0;
+        }
       }
     }
   }
@@ -5213,6 +5229,8 @@ export function buildMapVolume(
     // Montanhas viram modelo 3D proprio (MountainModel): ficam fora da
     // dobra e saem marcadas em MapVolume.mountains.
     mountainModels?: boolean;
+    // Placas do mapa (eventos de fundo): objeto em pe, nunca cerca.
+    signs?: ReadonlyArray<{ x: number; y: number }>;
   } = {},
 ): MapVolume {
   // Cada bloco e consultado muitas vezes: guarda a primeira resposta.
@@ -5692,7 +5710,174 @@ export function buildMapVolume(
     );
   };
 
+  // Objeto pequeno solto (placa, caixa de correio, placa de ginasio,
+  // estatua): grupo de ate 4 blocos solidos (2x2 no maximo), fora das
+  // construcoes com modelo, das fileiras (cerca, muro: 3+ blocos iguais em
+  // linha), da pedra e das arvores, com chao andavel na maior parte da
+  // volta e um desenho que nao e so chao. Fica em pe (cartao, como as
+  // arvores); antes boa parte deles caia no "bloco com cara de chao" e
+  // ficava deitada.
+  const inRun = (x: number, y: number): boolean => {
+    if (PRIMARY_FENCE_PIECES.has(blockAt(x, y)?.metatileId ?? -1) || fenceLike(x, y)) {
+      return true;
+    }
+
+    fenceId = blockAt(x, y)?.metatileId ?? -1;
+
+    return runOf(x, y, 1, 0) >= 3 || runOf(x, y, 0, 1) >= 3;
+  };
+  const objectCache = new Map<number, boolean>();
+  // Objeto que a cerca nao leva (placa de verdade, ou desenho que nao e de
+  // cerca).
+  const objectFixed = new Map<number, boolean>();
+  const signCells = new Set(
+    (options.signs ?? [])
+      .filter((sign) => sign.x >= 0 && sign.y >= 0 && sign.x < width && sign.y < height)
+      .map((sign) => sign.y * width + sign.x),
+  );
+  // A placa e o topo dela (so camada de cima, logo acima).
+  // Copa de arvore por cima da placa nao e o topo dela.
+  const signUnit = (cell: number): boolean =>
+    signCells.has(cell) ||
+    (mask[cell] === FOLD_OVERHANG &&
+      signCells.has(cell + width) &&
+      !leafyArt(blockAt(cell % width, Math.floor(cell / width))?.topPixels));
+  const smallObject = (x: number, y: number): boolean => {
+    const key = y * width + x;
+    const cached = objectCache.get(key);
+
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    let result = false;
+    const member = (cx: number, cy: number): boolean =>
+      cx >= 0 && cy >= 0 && cx < width && cy < height && solidAt(cx, cy) && !inRun(cx, cy);
+
+    if (style === 'outdoor' && !options.underground && member(x, y)) {
+      const group: number[] = [key];
+      const seen = new Set(group);
+
+      for (let i = 0; i < group.length && group.length <= 4; i++) {
+        const gx = group[i] % width;
+        const gy = (group[i] - gx) / width;
+
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const n = (gy + dy) * width + gx + dx;
+
+          // A placa (e o topo dela) e um objeto so: nao se junta aos
+          // mouroes ou vasos colados nela.
+          if (!seen.has(n) && member(gx + dx, gy + dy) && signUnit(n) === signUnit(group[i])) {
+            seen.add(n);
+            group.push(n);
+          }
+        }
+      }
+
+      const xs = group.map((cell) => cell % width);
+      const ys = group.map((cell) => Math.floor(cell / width));
+      const small =
+        group.length <= 4 && Math.max(...xs) - Math.min(...xs) <= 1 && Math.max(...ys) - Math.min(...ys) <= 1;
+      const plain = group.every(
+        (cell) =>
+          buildingIds[cell] === 0 &&
+          // Pedra solta (pedregulho, ponta de rochedo) e do relevo; a placa
+          // de madeira tem cara de pedra mas e placa.
+          (signUnit(cell) || (masses[cell] !== 1 && rockyCells[cell] !== 1)) &&
+          !waterEdgeArt(blockAt(cell % width, Math.floor(cell / width))?.pixels),
+      );
+
+      if (small && plain) {
+        // Volta: chao andavel na maior parte; as cores dele sao o fundo.
+        let around = 0;
+        let walkable = 0;
+        const ground = new Set<number>();
+
+        for (const cell of group) {
+          const gx = cell % width;
+          const gy = (cell - gx) / width;
+
+          for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            const nx = gx + dx;
+            const ny = gy + dy;
+
+            if (seen.has(ny * width + nx) || nx < 0 || ny < 0 || nx >= width || ny >= height) {
+              continue;
+            }
+
+            around++;
+
+            if (walkAt(nx, ny)) {
+              walkable++;
+
+              const pixels = blockAt(nx, ny)?.pixels;
+
+              for (let offset = 0; pixels && offset < pixels.length; offset += 4) {
+                ground.add((pixels[offset] << 16) | (pixels[offset + 1] << 8) | pixels[offset + 2]);
+              }
+            }
+          }
+        }
+
+        let art = 0;
+        let leafy = false;
+        const cellColors = new Map<number, number[]>();
+
+        for (const cell of group) {
+          const pixels = blockAt(cell % width, Math.floor(cell / width))?.pixels;
+
+          if (!pixels) {
+            continue;
+          }
+
+          // Folhas contadas so no desenho do objeto: a grama em volta da
+          // caixa de correio fazia o bloco parecer copa.
+          const own = new Uint8ClampedArray(pixels);
+          const objectColors: number[] = [];
+
+          cellColors.set(cell, objectColors);
+
+          for (let offset = 0; offset < own.length; offset += 4) {
+            if (own[offset + 3] >= 128 && !ground.has((own[offset] << 16) | (own[offset + 1] << 8) | own[offset + 2])) {
+              art++;
+              objectColors.push((own[offset] << 16) | (own[offset + 1] << 8) | own[offset + 2]);
+            } else {
+              own[offset + 3] = 0;
+            }
+          }
+
+          leafy ||= leafyArt(own);
+        }
+
+        // Placa no meio de uma cerca ou encostada numa parede: basta a
+        // frente andavel.
+        const signGroup = group.some(signUnit);
+
+        result = (signGroup ? walkable >= 1 : walkable * 2 >= around) && art >= 24 && !leafy;
+
+        // Bloco so com desenho de cerca (ponta da grade de Saffron ao lado
+        // de uma placa, cerquinha de dois mouroes) e sem placa: fica em pe,
+        // mas a cerca pode leva-lo. A placa (e o topo dela) nunca.
+        for (const cell of group) {
+          const sign = signUnit(cell);
+          const fenceArt = fenceFamilyStrict(cellColors.get(cell) ?? []) !== undefined;
+
+          objectFixed.set(cell, result && (sign || !fenceArt));
+        }
+      }
+
+      for (const cell of group) {
+        objectCache.set(cell, result);
+      }
+    }
+
+    objectCache.set(key, result);
+
+    return result;
+  };
+
   const kinds = new Uint8Array(width * height);
+  const objects = new Uint8Array(width * height);
 
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
@@ -5714,6 +5899,14 @@ export function buildMapVolume(
 
         if (options.mountainModels && buildingIds[index] === 0 && fenceEnd(x, below)) {
           kinds[index] = value === FOLD_OVERHANG ? CELL_PROP_TOP : CELL_PROP;
+          continue;
+        }
+
+        // Topo do objeto (a bola da placa de ginasio, a tampa da caixa de
+        // correio) e desenho de cima: segue o cartao para cima.
+        if (options.mountainModels && smallObject(x, y)) {
+          kinds[index] = value === FOLD_OVERHANG ? CELL_PROP_TOP : CELL_PROP;
+          objects[index] = objectFixed.get(index) ? 1 : 2;
           continue;
         }
 
@@ -5784,7 +5977,7 @@ export function buildMapVolume(
 
   if (style === 'outdoor') {
     splitForestHeads(width, height, kinds, blockAt);
-    flattenThinFences(width, height, kinds, blockAt, undefined, options.underground === true);
+    flattenThinFences(width, height, kinds, blockAt, undefined, options.underground === true, objects);
   }
 
   const groundSources =
@@ -5798,7 +5991,19 @@ export function buildMapVolume(
   const metatileAt = (x: number, y: number): number =>
     blockAt(x, y)?.metatileId ?? -1;
 
-  unifyGroupGround(width, height, kinds, CELL_PROP, groundSources, isGround, metatileAt);
+  // Debaixo dos objetos (cercas, placas, caixas de correio) o chao da
+  // cidade: o andavel mais comum em volta, sem os canteiros de flor (como
+  // o chao das construcoes, BuildingSubstitution.surroundingGround).
+  unifyGroupGround(
+    width,
+    height,
+    kinds,
+    CELL_PROP,
+    groundSources,
+    isGround,
+    metatileAt,
+    (x, y) => kinds[y * width + x] === CELL_GROUND && !blockAt(x, y)?.flower,
+  );
   unifyGroupGround(width, height, kinds, CELL_GRASS, groundSources, isGround, metatileAt);
 
   // Quinas de ledge: o chao fica com o proprio desenho (a volta do ledge
@@ -6020,6 +6225,7 @@ export function buildMapVolume(
     details,
     buildings,
     mountains,
+    objects,
   };
 }
 
@@ -7275,6 +7481,9 @@ export function keepTreesAndFences(
   // de fora o que so se repete como cerca: bicicletas em fila, a beirada
   // fina de barranco.
   const fenceArtCache = new Map<number, boolean>();
+  // So uma familia de cerca no desenho (uma placa tem o cinza do mourao e
+  // o vermelho das letras): para as pontas coladas numa cerca.
+  const strictFence = new Map<number, boolean>();
   const looksLikeFence = (x: number, y: number): boolean => {
     const key = y * width + x;
     let result = fenceArtCache.get(key);
@@ -7323,6 +7532,7 @@ export function keepTreesAndFences(
     }
 
     result = last - first + 1 >= 5 && fenceFamilyOf(colors) !== undefined;
+    strictFence.set(key, last - first + 1 >= 5 && fenceFamilyStrict(colors) !== undefined);
     fenceArtCache.set(key, result);
 
     return result;
@@ -7347,6 +7557,7 @@ export function keepTreesAndFences(
       const tree = leafy(x, y) || leafy(x, base);
       const fence =
         !tree &&
+        volume.objects?.[y * width + x] !== 1 &&
         !underground &&
         !rockOrWater(x, base) &&
         looksLikeFence(x, base) &&
@@ -7360,7 +7571,7 @@ export function keepTreesAndFences(
         continue;
       }
 
-      if (tree || fence) {
+      if (tree || fence || volume.objects?.[y * width + x]) {
         keep[y * width + x] = 1;
       }
 
@@ -7394,11 +7605,13 @@ export function keepTreesAndFences(
 
         if (
           fences[index] === 1 ||
+          volume.objects?.[index] === 1 ||
           !isProp(x, y) ||
           leafy(x, y) ||
           underground ||
           rockOrWater(x, y) ||
-          !looksLikeFence(x, y)
+          !looksLikeFence(x, y) ||
+          !strictFence.get(y * width + x)
         ) {
           continue;
         }
@@ -7433,6 +7646,65 @@ export function keepTreesAndFences(
       keep[index] = 1;
     }
   }
+
+  // Objetos pequenos soltos (placas, caixas de correio, placas de ginasio,
+  // estatuas: grupos de ate 4 blocos de objeto fora das cercas, 2x2 no
+  // maximo) ficam em pe como as arvores.
+  if (!underground) {
+    const visited = new Uint8Array(source.length);
+
+    for (let start = 0; start < source.length; start++) {
+      const sx = start % width;
+
+      if (visited[start] || fences[start] || !isProp(sx, (start - sx) / width)) {
+        continue;
+      }
+
+      const group = [start];
+      visited[start] = 1;
+
+      for (let i = 0; i < group.length; i++) {
+        const gx = group[i] % width;
+        const gy = (group[i] - gx) / width;
+
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const n = (gy + dy) * width + gx + dx;
+
+          if (
+            gx + dx >= 0 &&
+            gx + dx < width &&
+            gy + dy >= 0 &&
+            gy + dy < height &&
+            !visited[n] &&
+            !fences[n] &&
+            isProp(gx + dx, gy + dy)
+          ) {
+            visited[n] = 1;
+            group.push(n);
+          }
+        }
+      }
+
+      const xs = group.map((cell) => cell % width);
+      const ys = group.map((cell) => Math.floor(cell / width));
+
+      if (
+        group.length <= 4 &&
+        Math.max(...xs) - Math.min(...xs) <= 1 &&
+        Math.max(...ys) - Math.min(...ys) <= 1 &&
+        group.every(
+          (cell) =>
+            !rockOrWater(cell % width, Math.floor(cell / width)) &&
+            !waterEdgeArt(blockAt(cell % width, Math.floor(cell / width))?.pixels),
+        )
+      ) {
+        for (const cell of group) {
+          keep[cell] = 1;
+        }
+      }
+    }
+  }
+
 
   for (let index = 0; index < kinds.length; index++) {
     const kind = source[index];
@@ -7487,6 +7759,37 @@ export function leafyArt(pixels: Uint8ClampedArray | undefined): boolean {
 
 // Cercas do tileset primario do FRLG (branca, madeira).
 const FENCE_METATILES = new Set([0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5]);
+
+/**
+ * Beira de agua (canto de barranco com o mar, borda de lago): 35%+ do
+ * desenho (sem a grama) azul de agua. Nao e objeto para ficar em pe.
+ */
+function waterEdgeArt(pixels: Uint8ClampedArray | undefined): boolean {
+  let total = 0;
+  let blue = 0;
+
+  for (let offset = 0; pixels && offset < pixels.length; offset += 4) {
+    const r = pixels[offset];
+    const g = pixels[offset + 1];
+    const b = pixels[offset + 2];
+
+    if (pixels[offset + 3] < 128 || (g > r + 10 && g + 10 > b)) {
+      continue;
+    }
+
+    total++;
+
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const saturation = max === 0 ? 0 : (max - min) / max;
+
+    if (saturation >= 0.3 && b === max && b > r + 30) {
+      blue++;
+    }
+  }
+
+  return total > 0 && blue * 100 >= total * 35;
+}
 
 // Todas as pecas de cerca do tileset geral (inventario das cercas do FRLG):
 // DF/E7 mouroes, E6 troncos, E8-EF cantos e pontas, F0-F9 e FC/FD trilhos

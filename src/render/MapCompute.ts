@@ -52,6 +52,9 @@ export interface MapComputeInput {
   flowerFirstTile: number;
   flowerLastTile: number;
   warps: Array<{ x: number; y: number }>;
+
+  // Placas, caixas de correio, placas de ginasio (eventos de fundo).
+  signs?: Array<{ x: number; y: number }>;
   borderIds: number[];
 
   // Blocos ja com as construcoes substituidas.
@@ -177,6 +180,7 @@ export function computeMap(input: MapComputeInput): MapComputeResult {
       underground: input.underground,
       noThinMasses: input.flat,
       mountainModels: input.flat,
+      signs: input.signs,
     },
   );
 

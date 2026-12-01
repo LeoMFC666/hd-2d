@@ -2137,6 +2137,56 @@ export class MapCatalog {
   }
 
   /**
+   * Placas do mapa: eventos de fundo com script (placa, caixa de correio,
+   * placa de ginasio - tipos 0 a 4). Item escondido e base secreta ficam
+   * de fora.
+   */
+  readSigns(
+    romBytes: Uint8Array,
+    mapHeaderAddress: number,
+  ): Array<{ x: number; y: number }> {
+    if (!this.isValidRomPointer(romBytes, mapHeaderAddress, MAP_HEADER_SIZE)) {
+      return [];
+    }
+
+    const eventsAddress =
+      this.readU32(romBytes, mapHeaderAddress - GBA_ROM_BASE + 0x04);
+
+    if (!this.isValidRomPointer(romBytes, eventsAddress, 0x14)) {
+      return [];
+    }
+
+    const eventsOffset = eventsAddress - GBA_ROM_BASE;
+    const count = this.readU8(romBytes, eventsOffset + 0x03);
+    const signsAddress = this.readU32(romBytes, eventsOffset + 0x10);
+
+    if (count === 0 || !this.isValidRomPointer(romBytes, signsAddress, count * 12)) {
+      return [];
+    }
+
+    const signs: Array<{ x: number; y: number }> = [];
+
+    for (let index = 0; index < count; index++) {
+      const offset = signsAddress - GBA_ROM_BASE + index * 12;
+      const kind = this.readU8(romBytes, offset + 5);
+
+      if (kind > 4) {
+        continue;
+      }
+
+      const x = this.readU16(romBytes, offset);
+      const y = this.readU16(romBytes, offset + 2);
+
+      signs.push({
+        x: x >= 0x8000 ? x - 0x10000 : x,
+        y: y >= 0x8000 ? y - 0x10000 : y,
+      });
+    }
+
+    return signs;
+  }
+
+  /**
    * Borda de um layout pelo ENDERECO do layout (para layouts que vem da
    * RAM, quando o save usa um layout diferente do padrao do cabecalho).
    */
