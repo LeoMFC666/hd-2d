@@ -559,10 +559,12 @@ export function buildEastWestFenceRun(
 }
 
 /**
- * Barreira vermelha da Ciclovia: desenhada na camada de BAIXO (o chao do
- * bloco), numa faixa estreita (ate 9 px) com o vermelho da barreira, em
- * colunas de 3+ blocos solidos. Ela nao passa por findNorthSouthFences
- * (que le a camada de cima); fica deitada no chao se ninguem a tirar.
+ * Poste de luz vermelho da Ciclovia: desenhado em pe na camada de BAIXO do
+ * bloco (o chao), numa faixa estreita (ate 9 px) com o vermelho do poste,
+ * em colunas de 3+ blocos solidos, entre as pontas de duas cercas cinza. A
+ * cabeca da luminaria fica no bloco do lado (camada de cima), na altura do
+ * topo do poste: `head`. Nada disso passa por findNorthSouthFences (que le
+ * a camada de cima); ficava deitado no chao.
  */
 export function findBarrierColumns(
   width: number,
@@ -571,7 +573,7 @@ export function findBarrierColumns(
   graphics: ReadonlyMap<number, Gen3MetatileGraphics | null>,
   taken: ReadonlySet<number>,
   barrierColors: ReadonlySet<number>,
-): Array<{ x: number; y0: number; y1: number }> {
+): Array<{ x: number; y0: number; y1: number; head?: number }> {
   const cache = new Map<number, boolean>();
   const barrierArt = (metatileId: number): boolean => {
     let result = cache.get(metatileId);
@@ -630,7 +632,23 @@ export function findBarrierColumns(
 
     return !!block && block.collision !== 0 && !taken.has(y * width + x) && barrierArt(block.metatileId);
   };
-  const columns: Array<{ x: number; y0: number; y1: number }> = [];
+  // Cabeca da luminaria: camada de cima de um bloco vizinho com o vermelho.
+  const headArt = (index: number): boolean => {
+    const block = blocks[index];
+    const top = block ? graphics.get(block.metatileId)?.topPixels : undefined;
+    let opaque = 0;
+    let red = 0;
+
+    for (let p = 0; top && p < top.length; p += 4) {
+      if (top[p + 3] !== 0) {
+        opaque++;
+        red += barrierColors.has((top[p] << 16) | (top[p + 1] << 8) | top[p + 2]) ? 1 : 0;
+      }
+    }
+
+    return opaque >= 12 && red >= 8;
+  };
+  const columns: Array<{ x: number; y0: number; y1: number; head?: number }> = [];
 
   for (let x = 0; x < width; x++) {
     let y = 0;
@@ -648,7 +666,20 @@ export function findBarrierColumns(
       }
 
       if (y - y0 >= 3) {
-        columns.push({ x, y0, y1: y - 1 });
+        let head: number | undefined;
+
+        for (let row = y0; row < y && head === undefined; row++) {
+          for (const nx of [x + 1, x - 1]) {
+            const index = row * width + nx;
+
+            if (nx >= 0 && nx < width && !taken.has(index) && headArt(index)) {
+              head = index;
+              break;
+            }
+          }
+        }
+
+        columns.push({ x, y0, y1: y - 1, head });
       }
     }
   }

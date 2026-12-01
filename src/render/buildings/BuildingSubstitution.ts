@@ -321,6 +321,8 @@ export function substituteBuildings<T extends Block>(
   footprint?: ReadonlySet<number>;
   // Blocos das cercas norte-sul tiradas do chao (fences: 'cells').
   fenceCells?: number[];
+  // Cabecas das luminarias da Ciclovia tiradas do chao (fences: 'cells').
+  lampHeads?: number[];
 } {
   const result = blocks.slice();
   const resultGraphics = new Map(graphics);
@@ -1146,6 +1148,7 @@ export function substituteBuildings<T extends Block>(
 
   const footprint = new Set(taken);
   const fenceCells: number[] = [];
+  const lampHeads: number[] = [];
 
   // Cercas norte-sul: cartao em pe ao longo da coluna (ver FenceModel).
   if (!options.interior && options.fences !== false) {
@@ -1222,9 +1225,10 @@ export function substituteBuildings<T extends Block>(
       }
     }
 
-    // Barreira vermelha da Ciclovia (desenhada na camada de baixo): sai do
-    // chao e vira o modelo da barreira. No lugar fica o chao de um vizinho
-    // da coluna (a cerca cinza ja tirada) ou do lado.
+    // Poste de luz da Ciclovia (desenhado na camada de baixo): sai do chao
+    // e vira o modelo do poste. No lugar fica o chao de um vizinho da
+    // coluna (a cerca cinza ja tirada) ou do lado. A cabeca da luminaria
+    // (camada de cima do bloco do lado) sai junto.
     if (options.fences === 'cells') {
       const plainGround = (index: number): boolean => {
         const block = result[index];
@@ -1270,9 +1274,21 @@ export function substituteBuildings<T extends Block>(
             result[index] = { ...original, metatileId: fill.metatileId, collision: 0, solidModel: true } as T;
           }
         }
+
+        if (column.head !== undefined) {
+          const original = result[column.head];
+          const id = original ? groundOnly(original.metatileId) : undefined;
+
+          taken.add(column.head);
+          lampHeads.push(column.head);
+
+          if (original && id !== undefined) {
+            result[column.head] = { ...original, metatileId: id } as T;
+          }
+        }
       }
     }
   }
 
-  return { blocks: result, graphics: resultGraphics, buildings, footprint, fenceCells };
+  return { blocks: result, graphics: resultGraphics, buildings, footprint, fenceCells, lampHeads };
 }

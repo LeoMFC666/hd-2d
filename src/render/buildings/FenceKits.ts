@@ -1026,33 +1026,96 @@ export function buildBridgeRail(column: FenceSprite, x: number, y0: number): THR
   return finish(geo, material, 'fence-bridge');
 }
 
-// --- barreira da Ciclovia --------------------------------------------------
+// --- poste de luz da Ciclovia ----------------------------------------------
+
+/** Prisma redondo (8 lados) com as laterais projetadas de frente e a tampa de cima. */
+function addRoundSegment(
+  geo: Geo,
+  cx: number,
+  cz: number,
+  half: number,
+  y0: number,
+  y1: number,
+  front: (x: number, y: number) => V2,
+  top: (x: number, z: number) => V2,
+): void {
+  const sides = 8;
+  const radius = half / Math.cos(Math.PI / sides);
+  const ring = (y: number): V3[] =>
+    Array.from({ length: sides }, (_, i) => {
+      const angle = ((i + 0.5) / sides) * Math.PI * 2;
+
+      return [cx + Math.cos(angle) * radius, y, cz + Math.sin(angle) * radius];
+    });
+  const base = ring(y0);
+  const rim = ring(y1);
+
+  for (let i = 0; i < sides; i++) {
+    const j = (i + 1) % sides;
+    const normal = ((i + 1) / sides) * Math.PI * 2;
+
+    geo.quad(
+      [base[i], base[j], rim[j], rim[i]],
+      [front(base[i][0], y0), front(base[j][0], y0), front(rim[j][0], y1), front(rim[i][0], y1)],
+      sideShade(Math.cos(normal), Math.sin(normal)),
+    );
+  }
+
+  const apex: V3 = [cx, y1, cz];
+
+  for (let i = 0; i < sides; i++) {
+    const j = (i + 1) % sides;
+
+    geo.tri([rim[i], rim[j], apex], [top(rim[i][0], rim[i][2]), top(rim[j][0], rim[j][2]), top(cx, cz)], 1);
+  }
+}
 
 /**
- * Barreira vermelha da Ciclovia numa coluna do mapa, do desenho de cima
- * (`column`, linhas a partir de y0 * 16 + column.top):
- *  - postes brancos redondos onde o desenho tem o branco (a tampa do
- *    poste), 9 px de altura;
- *  - a barra vermelha entre eles a 4-7 px do chao; onde a faixa engorda
- *    (o refletor), um bloco vermelho mais alto, de 3 a 8 px.
- * Cores e desenho de cima da propria arte.
+ * Poste de luz vermelho da Ciclovia numa coluna do mapa. O GBA desenha o
+ * poste EM PE (de frente) ao longo da coluna: o pe embaixo, a base grossa
+ * com a borda laranja, o cano fino e, no alto, o braco que vai para o lado
+ * da pista ate a cabeca da luminaria (no bloco do lado: `head`). Aqui:
+ *  - base e cano redondos, em pe no pe do desenho, com a altura do
+ *    desenho e a textura dele de frente;
+ *  - braco vermelho no alto ate a cabeca, que fica pendurada na altura do
+ *    topo, com o proprio desenho;
+ *  - as pontas brancas das cercas cinza vizinhas (desenhadas nos mesmos
+ *    blocos): mouroes da cerca (`post`, da referencia da familia mourao).
  */
-export function buildBarrier(column: FenceSprite, x: number, y0: number, red: ReadonlySet<number>): THREE.Group {
+export function buildLampPost(
+  column: FenceSprite,
+  x: number,
+  y0: number,
+  red: ReadonlySet<number>,
+  options: { post?: { ref: FrontArt }; head?: { sprite: FenceSprite; x: number; y: number } } = {},
+): THREE.Group {
   const geo = new Geo();
   const { width, height, pixels } = column;
   const at = (col: number, row: number): number => pixels[row * width + col];
   const zOf = (row: number): number => y0 + (column.top + row) / PX;
   const xOf = (col: number): number => x + col / PX;
-  const material = materialOf({ sprite: column });
-  const fromAbove = (px: number, pz: number): V2 => uvAt(column, (px - x) * PX, (pz - y0) * PX - column.top);
+  const root = new THREE.Group();
+  const upright: THREE.Mesh[] = [];
   const isRed = (value: number): boolean => value !== 0 && red.has(value >>> 8);
   const isWhite = (value: number): boolean => value !== 0 && luma(value) >= 235;
-  const span = (row: number, test: (value: number) => boolean): [number, number] => {
+  const rowHas = (row: number, test: (value: number) => boolean): boolean => {
+    for (let col = 0; col < width; col++) {
+      if (test(at(col, row))) {
+        return true;
+      }
+    }
+
+    return false;
+  };
+  // Faixa do poste numa linha: o desenho sem sombra e sem o branco.
+  const band = (row: number): [number, number] => {
     let a = width;
     let b = -1;
 
     for (let col = 0; col < width; col++) {
-      if (test(at(col, row))) {
+      const value = at(col, row);
+
+      if (value !== 0 && !isShadowTone(value) && !isWhite(value)) {
         a = Math.min(a, col);
         b = Math.max(b, col);
       }
@@ -1060,108 +1123,181 @@ export function buildBarrier(column: FenceSprite, x: number, y0: number, red: Re
 
     return [a, b];
   };
-  // Largura da faixa (sem a sombra cinza) numa linha.
-  const band = (row: number): [number, number] => span(row, (value) => value !== 0 && !isShadowTone(value));
 
-  // Barras vermelhas: trechos de linhas com vermelho, separados pela
-  // largura (barra fina / refletor largo).
+  // Linhas do poste: do primeiro ao ultimo vermelho, mais o contorno do pe.
+  let redTop = -1;
+  let redBottom = -1;
+
   for (let row = 0; row < height; row++) {
-    const [ra, rb] = span(row, isRed);
-
-    if (rb < 0) {
-      continue;
+    if (rowHas(row, isRed)) {
+      redTop = redTop < 0 ? row : redTop;
+      redBottom = row;
     }
+  }
 
-    const wide = (r: number): boolean => {
-      const [a, b] = band(r);
+  if (redTop >= 0) {
+    const base = redBottom + 1 < height && band(redBottom + 1)[1] >= 0 ? redBottom + 1 : redBottom;
+    const heightOf = (row: number): number => (base + 1 - row) / PX;
+    const wide = (row: number): boolean => {
+      const [a, b] = band(row);
 
       return b - a + 1 >= 6;
     };
-    const kind = wide(row);
-    const r0 = row;
-    let left = Math.min(ra, band(row)[0]);
-    let right = Math.max(rb, band(row)[1]);
+    // Base grossa: as linhas largas de baixo; o cano fino, o resto ate o
+    // braco (as 2 linhas de cima).
+    let thickTop = base;
 
-    while (row + 1 < height && span(row + 1, isRed)[1] >= 0 && wide(row + 1) === kind) {
-      row++;
-      left = Math.min(left, band(row)[0]);
-      right = Math.max(right, band(row)[1]);
+    while (thickTop - 1 > redTop + 2 && wide(thickTop - 1)) {
+      thickTop--;
     }
 
-    const [y0px, y1px] = kind ? [3, 8] : [4, 7];
-    const middle = (r0 + row + 1) / 2;
-    const redColumn = (span(Math.floor(middle), isRed)[0] + span(Math.floor(middle), isRed)[1] + 1) / 2;
-    const face = (py: number): V2 => uvAt(column, redColumn, Math.min(height - 0.5, middle + (0.5 - (py * PX - y0px) / (y1px - y0px)) * 0.9));
+    const [ta, tb] = band(Math.min(base - 1, thickTop + 2));
+    const thickHalf = (tb - ta + 1) / PX / 2;
+    const thickX = xOf((ta + tb + 1) / 2);
+    const poleZ = zOf(base + 1) - thickHalf;
+    const material = materialOf({ sprite: column });
+    const frontFor = (a: number, b: number, cx: number, half: number) => (px: number, py: number): V2 =>
+      uvAt(column, a + ((px - (cx - half)) / (2 * half)) * (b - a + 1), Math.max(redTop, Math.min(base + 1, base + 1 - py * PX)));
+    const capFor = (a: number, b: number, cx: number, half: number, row: number) => (px: number): V2 =>
+      uvAt(column, a + ((px - (cx - half)) / (2 * half)) * (b - a + 1), row + 0.5);
 
-    geo.box(
-      { x0: xOf(left), x1: xOf(right + 1), y0: y0px / PX, y1: y1px / PX, z0: zOf(r0), z1: zOf(row + 1) },
-      (_px, py) => face(py),
-      (_z, py) => face(py),
-      fromAbove,
-    );
+    addRoundSegment(geo, thickX, poleZ, thickHalf, 0, heightOf(thickTop), frontFor(ta, tb, thickX, thickHalf), capFor(ta, tb, thickX, thickHalf, thickTop));
+
+    // Cano fino: no desenho ele e 1 px de vermelho entre contornos; em
+    // volta do cano, so o vermelho (o contorno vem da luz das faces).
+    const middleRow = Math.max(redTop + 2, Math.floor((redTop + thickTop) / 2));
+    const [na, nb] = band(middleRow);
+    const thinHalf = Math.max(1, nb - na + 1) / PX / 2;
+    const thinX = xOf((na + nb + 1) / 2);
+    const poleTop = heightOf(redTop);
+    const redColumn = (() => {
+      for (let col = na; col <= nb; col++) {
+        if (isRed(at(col, middleRow))) {
+          return col + 0.5;
+        }
+      }
+
+      return (na + nb + 1) / 2;
+    })();
+    const thinRed = (_px: number, py: number): V2 => uvAt(column, redColumn, Math.max(redTop + 2.5, Math.min(thickTop - 0.5, base + 1 - py * PX)));
+
+    addRoundSegment(geo, thinX, poleZ, thinHalf, heightOf(thickTop), poleTop, thinRed, (px) => thinRed(px, poleTop));
+
+    // Braco e cabeca da luminaria.
+    const head = options.head;
+
+    if (head) {
+      const hs = head.sprite;
+      let ha = hs.width;
+      let hb = -1;
+      let hr0 = hs.height;
+      let hr1 = -1;
+
+      for (let row = 0; row < hs.height; row++) {
+        for (let col = 0; col < hs.width; col++) {
+          const value = hs.pixels[row * hs.width + col];
+
+          if (value !== 0 && !isShadowTone(value)) {
+            ha = Math.min(ha, col);
+            hb = Math.max(hb, col);
+            hr0 = Math.min(hr0, row);
+            hr1 = Math.max(hr1, row);
+          }
+        }
+      }
+
+      if (hb >= ha) {
+        const headX0 = head.x + ha / PX;
+        const headX1 = head.x + (hb + 1) / PX;
+        const headTop = poleTop + 2 / PX;
+        const headBottom = headTop - (hr1 - hr0 + 1) / PX;
+        const headGeo = new Geo();
+        const headFront = (px: number, py: number): V2 =>
+          uvAt(hs, (px - head.x) * PX, hr0 + ((headTop - py) / (headTop - headBottom)) * (hr1 - hr0 + 1));
+
+        headGeo.box(
+          { x0: headX0, x1: headX1, y0: headBottom, y1: headTop, z0: poleZ - 3 / PX, z1: poleZ + 3 / PX },
+          headFront,
+          (_z, py) => headFront((headX0 + headX1) / 2, py),
+          (px) => uvAt(hs, (px - head.x) * PX, hr0 + 0.5),
+        );
+
+        const headMesh = headGeo.mesh(materialOf({ sprite: hs }));
+
+        root.add(headMesh);
+        upright.push(headMesh);
+
+        // Braco: do cano ate o meio da cabeca, 2 px abaixo do topo.
+        const armRow = redTop + 1;
+        const redCol = (() => {
+          for (let col = 0; col < width; col++) {
+            if (isRed(at(col, armRow))) {
+              return col + 0.5;
+            }
+          }
+
+          return (na + nb + 1) / 2;
+        })();
+        const armX0 = Math.min(thinX, (headX0 + headX1) / 2);
+        const armX1 = Math.max(thinX, (headX0 + headX1) / 2);
+        const armUv = (): V2 => uvAt(column, redCol, armRow + 0.5);
+
+        geo.box(
+          { x0: armX0, x1: armX1, y0: poleTop - 2 / PX, y1: poleTop, z0: poleZ - 1 / PX, z1: poleZ + 1 / PX },
+          armUv,
+          armUv,
+          armUv,
+        );
+      }
+    }
+
+    const mesh = geo.mesh(material);
+
+    root.add(mesh);
+    upright.push(mesh);
   }
 
-  // Postes brancos.
+  // Pontas brancas das cercas cinza (mouroes).
+  const posts: number[] = [];
+
   for (let row = 0; row < height; row++) {
-    if (span(row, isWhite)[1] < 0) {
+    if (!rowHas(row, isWhite)) {
       continue;
     }
 
     const r0 = row;
 
-    while (row + 1 < height && span(row + 1, isWhite)[1] >= 0) {
+    while (row + 1 < height && rowHas(row + 1, isWhite)) {
       row++;
     }
 
-    // A tampa com o contorno: a faixa nas linhas brancas, 1 linha acima.
-    let left = width;
-    let right = -1;
-
-    for (let r = r0; r <= row; r++) {
-      const [a, b] = band(r);
-
-      left = Math.min(left, a);
-      right = Math.max(right, b);
+    // Branco dentro do poste vermelho (o brilho do vidro) nao e mourao.
+    if (redTop >= 0 && r0 > redTop && row < redBottom) {
+      continue;
     }
 
-    const top = Math.max(0, r0 - 1);
-    const cx = xOf((left + right + 1) / 2);
-    const half = (right - left + 1) / PX / 2;
-    const cz = zOf((top + row + 1) / 2) + 2 / PX;
-    const white = (r0 + row + 1) / 2;
-    // O poste: corpo com a linha branca do meio (contorno dos lados), tampa
-    // com o desenho de cima.
-    const body = (px: number): V2 => uvAt(column, left + ((px - (cx - half)) / (2 * half)) * (right - left + 1), white);
-    const sides = 8;
-    const radius = half / Math.cos(Math.PI / sides);
-    const h = 9 / PX;
-    const ring = (y: number): V3[] =>
-      Array.from({ length: sides }, (_, i) => {
-        const angle = ((i + 0.5) / sides) * Math.PI * 2;
-
-        return [cx + Math.cos(angle) * radius, y, cz + Math.sin(angle) * radius];
-      });
-    const base = ring(0);
-    const rim = ring(h);
-
-    for (let i = 0; i < sides; i++) {
-      const j = (i + 1) % sides;
-      const normal = ((i + 1) / sides) * Math.PI * 2;
-
-      geo.quad([base[i], base[j], rim[j], rim[i]], [body(base[i][0]), body(base[j][0]), body(rim[j][0]), body(rim[i][0])], sideShade(Math.cos(normal), Math.sin(normal)));
-    }
-
-    const capRows = row - top + 1;
-    const capUv = (px: number, pz: number): V2 =>
-      uvAt(column, left + ((px - (cx - half)) / (2 * half)) * (right - left + 1), top + ((pz - (cz - half)) / (2 * half)) * capRows);
-    const apex: V3 = [cx, h + 1 / PX, cz];
-
-    for (let i = 0; i < sides; i++) {
-      const j = (i + 1) % sides;
-
-      geo.tri([rim[i], rim[j], apex], [capUv(rim[i][0], rim[i][2]), capUv(rim[j][0], rim[j][2]), capUv(cx, cz)], 1);
-    }
+    posts.push((r0 + row + 1) / 2);
   }
 
-  return finish(geo, material, 'fence-barrier');
+  const ref = options.post?.ref;
+  const refPost = ref ? typicalPost(ref) : undefined;
+
+  if (ref && refPost && posts.length > 0) {
+    const postGeo = new Geo();
+    const center = columnBandCenter(column);
+
+    for (const row of posts) {
+      addPost(postGeo, ref, refPost, xOf(center), zOf(row) + 2 / PX, SHAPES.mourao);
+    }
+
+    const mesh = postGeo.mesh(materialOf(ref));
+
+    root.add(mesh);
+    upright.push(mesh);
+  }
+
+  root.name = 'fence-lamp';
+  root.userData.upright = upright;
+
+  return root;
 }

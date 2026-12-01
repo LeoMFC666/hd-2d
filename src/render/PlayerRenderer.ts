@@ -223,12 +223,12 @@ import {
 } from './buildings/FenceFamilies';
 import {
   analyzeFront,
-  buildBarrier,
   buildBridgeRail,
   buildEastWestFence,
   buildNorthSouthFence,
   columnBandCenter,
   columnPostRows,
+  buildLampPost,
   eastWestLineZ,
   type FrontArt,
 } from './buildings/FenceKits';
@@ -3947,13 +3947,14 @@ export class PlayerRenderer {
               modelPixel,
               data.blocks,
               data.graphics,
-              substituted.fenceCells,
+              [...(substituted.fenceCells ?? []), ...(substituted.lampHeads ?? [])],
               renderData.blocks,
               renderData.graphics,
             ),
             modelPixelAt(composed.groundBase, map.width, map.height),
             volume.groundSources,
             (id) => metatileTopSprite(renderData.graphics.get(id)),
+            substituted.lampHeads ?? [],
           )
         : [];
 
@@ -5191,6 +5192,8 @@ function buildFenceModels(
   groundSources: Int32Array,
   // Camada de cima de um metatile do mapa (as referencias do tileset geral).
   metatileSprite: (metatileId: number) => FenceSprite | undefined,
+  // Cabecas das luminarias da Ciclovia (blocos tirados do chao).
+  lampHeads: readonly number[] = [],
 ): THREE.Group[] {
   const PROP_TOP = 4;
 
@@ -5378,8 +5381,26 @@ function buildFenceModels(
     }
   }
 
+  // Desenho inteiro (16x16, sem recorte) de um bloco.
+  const fullCell = (cx: number, cy: number): Uint32Array => {
+    const out = new Uint32Array(256);
+
+    for (let py = 0; py < 16; py++) {
+      for (let px = 0; px < 16; px++) {
+        const value = artAt(cx * 16 + px, cy * 16 + py);
+        const r = value >>> 24;
+        const g = (value >>> 16) & 255;
+        const b = (value >>> 8) & 255;
+
+        out[py * 16 + px] = value !== 0 && !(g > r + 10 && g + 10 > b) ? value : 0;
+      }
+    }
+
+    return out;
+  };
+
   // Colunas norte-sul, em trechos de uma familia so (na Ciclovia a cerca
-  // cinza e a barreira vermelha se revezam na mesma coluna).
+  // cinza e o poste de luz se revezam na mesma coluna).
   const cellFamily = (x: number, y: number): FenceFamily | undefined => {
     const cell = fenceSprite(x, x, y, y, artAt, groundColors(x, x, y, y));
 
@@ -5399,7 +5420,25 @@ function buildFenceModels(
     }
 
     if (family === 'barreira') {
-      models.push(buildBarrier(column, x, y0, BARRIER_COLORS));
+      const head = lampHeads.find((index) => {
+        const hx = index % width;
+        const hy = (index - hx) / width;
+
+        return Math.abs(hx - x) === 1 && hy >= y0 && hy <= y1;
+      });
+      const hx = head === undefined ? 0 : head % width;
+      const hy = head === undefined ? 0 : (head - hx) / width;
+
+      models.push(
+        buildLampPost(column, x, y0, BARRIER_COLORS, {
+          post: (() => {
+            const ref = referenceFor('mourao');
+
+            return ref ? { ref } : undefined;
+          })(),
+          head: head === undefined ? undefined : { sprite: { pixels: fullCell(hx, hy), width: 16, height: 16, top: 0 }, x: hx, y: hy },
+        }),
+      );
       return;
     }
 
@@ -5422,8 +5461,11 @@ function buildFenceModels(
     const cx = x + columnBandCenter(column) / 16;
     const first = posts[0] ?? y0 + column.top / 16;
     const last = posts[posts.length - 1] ?? y0 + (column.top + column.height) / 16;
-    const zStart = lineZ.get((y0 - 1) * width + x) ?? first;
-    const zEnd = lineZ.get((y1 + 1) * width + x) ?? last;
+    // Ponta: a fileira leste-oeste que a coluna encontra ou, colado na
+    // coluna, o mourao da ponta desenhado no bloco de outra familia (o poste
+    // de luz da Ciclovia tem as pontas das cercas cinza nos blocos dele).
+    const zStart = lineZ.get((y0 - 1) * width + x) ?? (isFence(x, y0 - 1) && !horizontal(x, y0 - 1) ? y0 - 1 + 14 / 16 : first);
+    const zEnd = lineZ.get((y1 + 1) * width + x) ?? (isFence(x, y1 + 1) && !horizontal(x, y1 + 1) ? y1 + 1 + 6 / 16 : last);
 
     models.push(buildNorthSouthFence(family, ref, cx, posts, zStart, zEnd));
   };

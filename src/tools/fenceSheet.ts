@@ -5,10 +5,10 @@ import { MapCatalog } from '../gen3/world/MapCatalog';
 import { BARRIER_COLORS, fenceFamilyOf, type FenceFamily } from '../render/buildings/FenceFamilies';
 import {
   analyzeFront,
-  buildBarrier,
   buildBridgeRail,
   buildEastWestFence,
   buildNorthSouthFence,
+  buildLampPost,
   columnBandCenter,
   columnPostRows,
 } from '../render/buildings/FenceKits';
@@ -31,7 +31,9 @@ interface Sample {
   eastWest?: number[];
   northSouth?: number[];
   bridge?: number[];
-  barrier?: number[];
+  // Poste de luz: a coluna, a cabeca da luminaria (bloco do lado do
+  // primeiro) e a cerca cinza das pontas (referencia dos mouroes).
+  lamp?: { column: number[]; head: number; fence: number };
   cells?: number[];
 }
 
@@ -41,7 +43,7 @@ const SAMPLES: Sample[] = [
   { title: 'Grade azul', where: 'Saffron, Celadon', map: [3, 10], eastWest: [0x30d, 0x30d, 0x30d], northSouth: [0x320, 0x320, 0x320] },
   { title: 'Pedras', where: 'Indigo Plateau, Rota 23', map: [3, 9], cells: [0x2c7, 0x2c7, 0x2c7] },
   { title: 'Corrimão da ponte', where: 'Ponte Pepita (Cerulean, Rota 24)', map: [3, 3], bridge: [0x2ee, 0x2cd, 0x2ee, 0x2cd, 0x2d5] },
-  { title: 'Barreira', where: 'Ciclovia (Rotas 16-18)', map: [3, 35], barrier: [0x323, 0x32b, 0x333] },
+  { title: 'Poste de luz', where: 'Ciclovia (Rotas 16-18)', map: [3, 35], lamp: { column: [0x323, 0x32b, 0x333], head: 0x324, fence: 0xe7 } },
 ];
 
 const BASE = 0x08000000;
@@ -175,11 +177,25 @@ function sampleModels(sample: Sample, graphics: Map<number, Gen3MetatileGraphics
     }
   }
 
-  if (sample.barrier) {
-    const column = fenceSprite(0, 0, 0, sample.barrier.length - 1, gridArt(graphics, sample.barrier.map((id) => [id])));
+  if (sample.lamp) {
+    const { column: ids, head, fence } = sample.lamp;
+    const column = fenceSprite(0, 0, 0, ids.length - 1, gridArt(graphics, ids.map((id) => [id])));
+    const headArt = gridArt(graphics, [[head]]);
+    const headPixels = new Uint32Array(256);
+
+    for (let i = 0; i < 256; i++) {
+      headPixels[i] = headArt(i % 16, Math.floor(i / 16));
+    }
+
+    const fenceSpriteRow = fenceSprite(0, 0, 0, 0, gridArt(graphics, [[fence]]));
 
     if (column) {
-      group.add(buildBarrier(column, 0, 0, BARRIER_COLORS));
+      group.add(
+        buildLampPost(column, 0, 0, BARRIER_COLORS, {
+          post: fenceSpriteRow ? { ref: analyzeFront(fenceSpriteRow) } : undefined,
+          head: { sprite: { pixels: headPixels, width: 16, height: 16, top: 0 }, x: 1, y: 0 },
+        }),
+      );
     }
   }
 
@@ -251,7 +267,8 @@ function renderViews(models: THREE.Group, size: [number, number]): [HTMLCanvasEl
     const camera = new THREE.PerspectiveCamera(30, size[0] / size[1], 0.05, 100);
     // Perto o bastante para a largura do modelo encher a vista (de lado, a
     // diagonal do modelo).
-    const distance = (yaw === 0 ? Math.max(extent.x, extent.z) * 1.4 : Math.hypot(extent.x, extent.z) * 1.35) + 1.4;
+    const distance =
+      Math.max(yaw === 0 ? Math.max(extent.x, extent.z) * 1.4 : Math.hypot(extent.x, extent.z) * 1.35, extent.y * 1.9) + 1.4;
 
     // Mesma inclinacao da camera do jogo (10 para cima, 11 para tras).
     camera.position.set(
@@ -259,7 +276,7 @@ function renderViews(models: THREE.Group, size: [number, number]): [HTMLCanvasEl
       distance * 0.67,
       center.z + Math.cos(yaw) * distance * 0.74,
     );
-    camera.lookAt(center.x, extent.y * 0.3, center.z);
+    camera.lookAt(center.x, extent.y * 0.45, center.z);
     renderer.render(scene, camera);
 
     const canvas = document.createElement('canvas');
@@ -280,7 +297,13 @@ async function run(rom: Uint8Array, root: HTMLElement): Promise<void> {
   root.textContent = '';
 
   for (const sample of SAMPLES) {
-    const ids = [...(sample.eastWest ?? []), ...(sample.northSouth ?? []), ...(sample.bridge ?? []), ...(sample.barrier ?? []), ...(sample.cells ?? [])];
+    const ids = [
+      ...(sample.eastWest ?? []),
+      ...(sample.northSouth ?? []),
+      ...(sample.bridge ?? []),
+      ...(sample.lamp ? [...sample.lamp.column, sample.lamp.head, sample.lamp.fence] : []),
+      ...(sample.cells ?? []),
+    ];
     const graphics = metatiles(rom, sample.map, ids);
     const row = document.createElement('section');
     const title = document.createElement('h2');
@@ -291,9 +314,11 @@ async function run(rom: Uint8Array, root: HTMLElement): Promise<void> {
 
     const tileRows = sample.eastWest
       ? [sample.eastWest, ...(sample.northSouth ?? []).map((id) => [id])]
-      : (sample.bridge ?? sample.barrier ?? []).length
-        ? (sample.bridge ?? sample.barrier ?? []).map((id) => [id])
-        : [sample.cells ?? []];
+      : sample.lamp
+        ? sample.lamp.column.map((id, i) => (i === 0 ? [id, sample.lamp!.head] : [id]))
+        : sample.bridge
+          ? sample.bridge.map((id) => [id])
+          : [sample.cells ?? []];
 
     drawTiles(tiles, graphics, tileRows, 4);
 

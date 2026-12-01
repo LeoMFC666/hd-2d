@@ -11,8 +11,8 @@
  *  - grade: grade azul de metal (Saffron, Celadon);
  *  - pedra: pedras brancas octogonais (Indigo Plateau e a rota de antes);
  *  - ponte: corrimao amarelo de madeira das pontes (Ponte Pepita);
- *  - barreira: barreira vermelha com postes brancos da Ciclovia (desenhada
- *    no chao, na camada de baixo).
+ *  - barreira: poste de luz vermelho da Ciclovia, entre as pontas das
+ *    cercas cinza (desenhado em pe na camada de baixo, o chao).
  */
 
 export type FenceFamily = 'mourao' | 'tronco' | 'grade' | 'pedra' | 'ponte' | 'barreira';
@@ -21,16 +21,16 @@ const KEYS: ReadonlyArray<[FenceFamily, ReadonlySet<number>]> = [
   ['mourao', new Set([0x94a5b5, 0xf7f7ff, 0xcedeef, 0xadbdce])],
   ['tronco', new Set([0x7b4a4a, 0x946b6b, 0xdec6a5, 0xbd948c, 0x5a3942])],
   ['grade', new Set([0x9ccef7, 0x2152a5, 0x52a5ce, 0xefefef])],
-  ['pedra', new Set([0xd6d6de, 0xb5b5a5, 0x94948c, 0xffffff, 0x52526b])],
+  ['pedra', new Set([0xd6d6de, 0xb5b5a5, 0x94948c, 0xffffff])],
   ['ponte', new Set([0xefe78c, 0xad944a, 0xc6ad6b])],
   ['barreira', new Set([0xc64a42, 0xde6b63, 0xffce8c])],
 ];
 
-/** Cores-chave da barreira da Ciclovia (vermelho e laranja). */
+/** Cores-chave do poste de luz da Ciclovia (vermelho e laranja). */
 export const BARRIER_COLORS: ReadonlySet<number> = KEYS[KEYS.length - 1][1];
 
 // Contorno e sombra (iguais em todas as cercas).
-const NEUTRAL = new Set([0x7b7b84, 0x5a5a73, 0x424a6b]);
+const NEUTRAL = new Set([0x7b7b84, 0x5a5a73, 0x424a6b, 0x52526b]);
 
 /**
  * Familia do desenho (cores RGB, uma por pixel opaco, sem o chao), ou
